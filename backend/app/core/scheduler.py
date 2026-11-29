@@ -1,4 +1,5 @@
 import concurrent.futures
+import hashlib
 import json
 import os
 from backend import storage
@@ -45,6 +46,7 @@ _mcp_spot_maintenance_at = {}
 _execution_sync_futures = {}
 _execution_sync_executor = None
 _execution_sync_last = {}
+_execution_sync_clients = {}
 _exclusive_maintenance_retry = {}
 _maintenance_run_locks = {}
 _plan_scan_cursor = 0
@@ -52,6 +54,7 @@ _recent_plan_scan_cursor = (0, 0)
 _protection_scan_progress = {}
 _background_receipt_future = None
 _background_receipt_cursor = None
+_background_receipt_last_at = 0.0
 _dispatch_cursor = 0
 _queue_wakeup = threading.Event()
 _queue_thread = None
@@ -419,10 +422,10 @@ def _run_config_maintenance(config):
     elif mode == "REAL":
         from backend.utils.position_protection import PositionProtection
         try:
-            import hashlib
-            fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
+            fingerprint = _config_fingerprint(config)
+            ttl = positive_setting('SCHEDULER_CLIENT_TTL_SECONDS', 1800)
             cached = _protection_clients.get(config_id)
-            if not cached or cached[0] != fingerprint or time.monotonic() - cached[1] > 300:
+            if not cached or cached[0] != fingerprint or time.monotonic() - cached[1] > ttl:
                 if cached:
                     cached[2].mt.close()
                 cached = (fingerprint, time.monotonic(), PositionProtection(MarketTool(config_id=config_id)))
@@ -552,17 +555,57 @@ def _submit_maintenance(config) -> bool:
     return True
 
 
+def _config_fingerprint(config: dict) -> str:
+    return hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _close_market_tool(mt) -> None:
+    close = getattr(mt, 'close', None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _get_execution_sync_client(config: dict):
+    cid = config['config_id']
+    fingerprint = _config_fingerprint(config)
+    ttl = positive_setting('SCHEDULER_CLIENT_TTL_SECONDS', 1800)
+    stale_mt = None
+    with _scheduler_lock:
+        cached = _execution_sync_clients.get(cid)
+        if cached and cached[0] == fingerprint and cached[3] is MarketTool and time.monotonic() - cached[1] < ttl:
+            return cached[2]
+        if cached:
+            stale_mt = cached[2]
+    if stale_mt is not None:
+        _close_market_tool(stale_mt)
+    mt = MarketTool(config_id=cid)
+    with _scheduler_lock:
+        _execution_sync_clients[cid] = (fingerprint, time.monotonic(), mt, MarketTool)
+    return mt
+
+
+def _evict_execution_sync_client(config_id: str) -> None:
+    with _scheduler_lock:
+        cached = _execution_sync_clients.pop(config_id, None)
+    if cached:
+        _close_market_tool(cached[2])
+
+
 def _submit_execution_sync(config):
     """Separate worker pool: history catch-up must never delay protective exits."""
     global _execution_sync_executor
     if str(config.get('mode') or '').upper() != 'REAL':
         return
     cid = config['config_id']
+    sync_interval = positive_setting('SCHEDULER_EXECUTION_SYNC_SECONDS', 60)
     with _scheduler_lock:
         current = _execution_sync_futures.get(cid)
         if current and not current.done():
             return
-        if time.monotonic() - _execution_sync_last.get(cid, 0) < 30:
+        if time.monotonic() - _execution_sync_last.get(cid, 0) < sync_interval:
             return
         _execution_sync_last[cid] = time.monotonic()
         if _execution_sync_executor is None:
@@ -576,15 +619,16 @@ def _submit_execution_sync(config):
 
 def _sync_execution(config):
     from backend.utils.execution_ledger import ExecutionLedger
+    cid = config['config_id']
     try:
-        mt = MarketTool(config_id=config['config_id'])
+        mt = _get_execution_sync_client(config)
         from backend.utils.execution_stream import ensure_stream
         from backend.utils.execution_metrics import update_post_exit
         symbols = config.get('mcp_owned_symbols') if config.get('mcp_symbol_scope') == 'all' else [config['symbol']]
         for symbol in symbols or []:
             try:
                 ensure_stream(mt, symbol=symbol)
-                ledger = ExecutionLedger(mt.exchange, config['config_id'], symbol)
+                ledger = ExecutionLedger(mt.exchange, cid, symbol)
                 # Account/symbol fills do not require a task owner. Persist them
                 # even while historical task attribution is still catching up.
                 result = ledger.sync(require_index=False)
@@ -592,24 +636,25 @@ def _sync_execution(config):
                 try:
                     ledger.reconcile_conditional_children()
                 except Exception as child_exc:
-                    logger.warning(f"[ExecutionSync] {config['config_id']} {symbol} child-link: {child_exc}")
+                    logger.warning(f"[ExecutionSync] {cid} {symbol} child-link: {child_exc}")
                 if ledger.index_state.get('complete'):
                     from backend.utils.execution_history_work import drain_scope_history
                     drain_scope_history(ledger.scope, ledger.symbol)
                 update_post_exit(mt.exchange, ledger.scope, ledger.symbol)
                 if result.get('error'):
-                    logger.warning(f"[ExecutionSync] {config['config_id']} {symbol}: {result['error']}")
+                    logger.warning(f"[ExecutionSync] {cid} {symbol}: {result['error']}")
             except Exception as exc:
-                logger.warning(f"[ExecutionSync] {config['config_id']} {symbol}: {exc}")
+                logger.warning(f"[ExecutionSync] {cid} {symbol}: {exc}")
         try:
             from backend.utils.real_returns import sync_binance_cashflows
-            flow_sync = sync_binance_cashflows(mt.exchange, config['config_id'])
+            flow_sync = sync_binance_cashflows(mt.exchange, cid)
             if flow_sync.get('error'):
-                logger.warning('[CashflowSync] %s: %s', config['config_id'], flow_sync['error'])
+                logger.warning('[CashflowSync] %s: %s', cid, flow_sync['error'])
         except Exception as exc:
-            logger.warning('[CashflowSync] %s: %s', config['config_id'], type(exc).__name__)
+            logger.warning('[CashflowSync] %s: %s', cid, type(exc).__name__)
     except Exception as exc:
-        logger.warning(f"[ExecutionSync] {config['config_id']}: {exc}")
+        _evict_execution_sync_client(cid)
+        logger.warning(f"[ExecutionSync] {cid}: {exc}")
 
 
 def _submit_agent(config, scheduled_at: str) -> bool:
@@ -692,7 +737,7 @@ def _start_agent_queue():
         return
     def drain():
         while True:
-            _queue_wakeup.wait(1)
+            _queue_wakeup.wait(positive_setting('SCHEDULER_QUEUE_POLL_SECONDS', 5))
             _queue_wakeup.clear()
             try:
                 dispatch_agent_queue()
@@ -935,6 +980,7 @@ def protection_tick():
                 continue
     _retire_scheduler_clients(configs)
     _tick_background_receipts()
+    return bool(ids or mock_ids)
 
 
 def _retire_scheduler_clients(configs):
@@ -948,6 +994,16 @@ def _retire_scheduler_clients(configs):
                         _protection_clients.pop(cid, None)
                 finally:
                     lock.release()
+    with _scheduler_lock:
+        for cid in list(_execution_sync_clients):
+            if cid in configs:
+                continue
+            future = _execution_sync_futures.get(cid)
+            if future and not future.done():
+                continue
+            cached = _execution_sync_clients.pop(cid, None)
+            if cached:
+                _close_market_tool(cached[2])
     retire_runtime_caches()
     for mapping in (_maintenance_run_locks, _protection_scan_progress, _execution_sync_last,
                     _disabled_mock_maintenance_at, _mcp_spot_maintenance_at, _last_run_times):
@@ -962,7 +1018,7 @@ def _retire_scheduler_clients(configs):
 
 
 def _tick_background_receipts():
-    global _background_receipt_future, _background_receipt_cursor
+    global _background_receipt_future, _background_receipt_cursor, _background_receipt_last_at
     if _background_receipt_future is not None:
         if not _background_receipt_future.done():
             return
@@ -970,11 +1026,16 @@ def _tick_background_receipts():
             _background_receipt_cursor = _background_receipt_future.result().get('next_cursor')
         except Exception as exc:
             logger.warning('Background receipt verification failed: %s', type(exc).__name__)
+    if not _background_receipt_cursor:
+        poll_interval = positive_setting('SCHEDULER_RECEIPT_POLL_SECONDS', 15)
+        if time.monotonic() - _background_receipt_last_at < poll_interval:
+            return
     from backend.utils import trade_operations
     callback = getattr(trade_operations, 'reconcile_background_receipts', None)
     if callback is None:
         return
     try:
+        _background_receipt_last_at = time.monotonic()
         _background_receipt_future = submit_capacity(
             _get_maintenance_executor(), 'recovery', callback, critical=True,
             limit=positive_setting('RUNTIME_SCAN_BATCH_SIZE', 32), after_cursor=_background_receipt_cursor)
@@ -988,11 +1049,13 @@ def _start_protection_monitor():
         return
     def monitor():
         while True:
+            active = False
             try:
-                protection_tick()
+                active = bool(protection_tick())
             except Exception as exc:
                 logger.error(f'[PositionProtection] monitor failed: {exc}')
-            time.sleep(5)
+            delay = positive_setting('SCHEDULER_PROTECTION_ACTIVE_SECONDS', 5) if active else positive_setting('SCHEDULER_PROTECTION_IDLE_SECONDS', 15)
+            time.sleep(delay)
     _protection_thread = threading.Thread(target=monitor, name='protection-monitor', daemon=True)
     _protection_thread.start()
 
