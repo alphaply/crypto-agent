@@ -94,6 +94,24 @@ def normalize_close(exit_type, amount=None, close_all=False, contract_version=1)
             'amount': amount, 'close_all': close_all}
 
 
+def extract_conditional_execution_order_id(order: dict | None, exchange_id: str | None = None) -> str | None:
+    """Extract the regular execution child order ID from a conditional order payload."""
+    info = (order or {}).get('info') or {}
+    candidates = [info.get('actualOrderId')]
+    if exchange_id == 'okx':
+        candidates.append(info.get('ordId'))
+        ord_list = info.get('ordIdList')
+        if isinstance(ord_list, list):
+            candidates.extend(ord_list)
+    for raw in candidates:
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text and text not in {'0', '-1'}:
+            return text
+    return None
+
+
 def parse_order_reference(value):
     value = str(value)
     channel, separator, raw = value.partition(':')

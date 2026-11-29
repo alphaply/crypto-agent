@@ -589,6 +589,10 @@ def _sync_execution(config):
                 # even while historical task attribution is still catching up.
                 result = ledger.sync(require_index=False)
                 ledger.index_saved_plans()
+                try:
+                    ledger.reconcile_conditional_children()
+                except Exception as child_exc:
+                    logger.warning(f"[ExecutionSync] {config['config_id']} {symbol} child-link: {child_exc}")
                 if ledger.index_state.get('complete'):
                     from backend.utils.execution_history_work import drain_scope_history
                     drain_scope_history(ledger.scope, ledger.symbol)

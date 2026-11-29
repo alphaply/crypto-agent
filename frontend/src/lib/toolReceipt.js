@@ -137,7 +137,9 @@ export function tradeReceiptRows(content, { request = {}, fallbackStatus, toolNa
       originalReason: typeof args.reason === 'string' ? args.reason : undefined,
       symbol: detail.symbol ?? row.symbol ?? intent.symbol ?? envelope.symbol,
       side: detail.pos_side ?? detail.position_side ?? detail.side ?? row.pos_side ?? row.position_side ?? row.side ?? args.side ?? args.pos_side ?? ({ BUY_LIMIT: 'BUY', SELL_LIMIT: 'SELL' }[args.action]),
-      amount: detail.quantity_mode === 'all' || args.close_all === true ? 'all'
+      amount: detail.quantity_mode === 'all' || args.close_all === true
+        || (action === 'protect' && args.amount == null && detail.amount == null && detail.requested_amount == null)
+        ? 'all'
         : editing
           ? detail.requested_remaining_amount ?? args.remaining_amount ?? detail.requested_amount ?? detail.amount ?? args.amount
           : detail.requested_amount ?? detail.amount ?? row.amount ?? args.amount,

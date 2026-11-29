@@ -18,7 +18,8 @@ from backend.utils.trade_order_evidence import classify_saved_order, rejection_e
 from backend.utils.position_protection import PositionProtection, TERMINAL, _lock
 from backend.utils.position_management import managed_action, ensure_managed, enabled as management_enabled
 from backend.utils.exit_orders import (
-    LIMIT_TYPES, canonical_order_type, exit_group, is_conditional,
+    LIMIT_TYPES, canonical_order_type, exit_group,
+    extract_conditional_execution_order_id, is_conditional,
     normalize_close, observed_order_status, order_reference, parse_order_reference,
     positive_number, validate_exit_order,
 )
@@ -182,11 +183,9 @@ class IndependentExits(PositionProtection):
         if conditional:
             native_status = str(info.get('algoStatus') or info.get('state') or '').upper()
             record['parent_status'] = native_status or order.get('status')
-            actual = info.get('actualOrderId') or (info.get('ordId') if self.ex.id == 'okx' else None)
-            if str(actual) in {'0', '-1'}:
-                actual = None
-            if actual and str(actual) not in {'0', '-1'}:
-                record.update(execution_order_id=str(actual), parent_algo_id=record['id'], triggered=True)
+            actual = extract_conditional_execution_order_id(order, self.ex.id)
+            if actual:
+                record.update(execution_order_id=actual, parent_algo_id=record['id'], triggered=True)
                 return self._query(record, symbol, budget=budget)
             if (native_status in {'NEW', 'LIVE'} and order.get('filled') is None
                     and previous_status not in TERMINAL and not record.get('cancel_confirmed_at')):
@@ -215,6 +214,8 @@ class IndependentExits(PositionProtection):
         if (child or not conditional) and order.get('amount') is not None:
             actual_amount = positive(order['amount'], 'execution quantity', zero=True)
             if record.get('quantity_mode') == 'all':
+                if actual_amount <= 0 and float(record.get('filled') or 0) > 0:
+                    actual_amount = float(record['filled'])
                 record['execution_amount'] = actual_amount
                 record['resolved_amount'] = actual_amount * float(self._market(symbol).get('contractSize') or 1)
             else:
@@ -710,14 +711,14 @@ class IndependentExits(PositionProtection):
                 if attempt:
                     attempt.submission_state = 'submitted'
                 info = response.get('info') or {}
-                actual = info.get('actualOrderId') or (info.get('ordId') if conditional and self.ex.id == 'okx' else None)
-                if conditional and actual and str(actual) not in {'0', '-1'}:
+                actual = extract_conditional_execution_order_id(response, self.ex.id) if conditional else None
+                if conditional and actual:
                     from backend.utils.trade_operations import financial_ack_only
                     if financial_ack_only.get():
-                        record.update(execution_order_id=str(actual), parent_algo_id=record['id'], triggered=True, verification_pending=True)
+                        record.update(execution_order_id=actual, parent_algo_id=record['id'], triggered=True, verification_pending=True)
                         self._save(plan)
                         raise RuntimeError('Conditional cancellation raced triggering; background verification pending')
-                    record.update(execution_order_id=str(actual), parent_algo_id=record['id'], triggered=True)
+                    record.update(execution_order_id=actual, parent_algo_id=record['id'], triggered=True)
                     self._save(plan)
                     budget = verify_budget or {'deadline': time.monotonic() + 2, 'calls': 0}
                     return self._cancel(record, plan, allow_child=allow_child, verify_budget=budget)

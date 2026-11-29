@@ -252,6 +252,99 @@ class ExecutionLedger:
             self.reconcile_linked_fills()
         return self.index_state
 
+    def reconcile_conditional_children(self, *, max_queries: int = 10, cooldown_seconds: int = 300) -> int:
+        """Resolve triggered conditional/algo order links to their regular child order IDs."""
+        import ccxt
+        from backend.utils.exit_orders import extract_conditional_execution_order_id
+        with get_db_conn() as conn:
+            has_unattributed = conn.execute(
+                'SELECT 1 FROM execution_fills WHERE account_scope=%s AND symbol=%s AND config_id IS NULL LIMIT 1',
+                (self.scope, self.symbol),
+            ).fetchone()
+            if not has_unattributed:
+                return 0
+            candidates = conn.execute(
+                """SELECT l.storage_id, l.order_id, l.role, l.payload
+                FROM execution_order_links l
+                WHERE l.account_scope=%s AND l.symbol=%s AND l.config_id=%s
+                  AND (l.order_id LIKE 'algo:%%'
+                       OR (l.role IN ('stop_loss', 'take_profit')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM execution_fills f
+                               WHERE f.account_scope=l.account_scope
+                                 AND f.symbol=l.symbol
+                                 AND f.order_id=l.order_id
+                           )))
+                ORDER BY l.storage_id DESC""",
+                (self.scope, self.symbol, self.config_id),
+            ).fetchall()
+        now = time.time()
+        resolved = 0
+        queried = 0
+        for row in candidates:
+            if queried >= max_queries:
+                break
+            meta = json.loads(row['payload'] or '{}')
+            if meta.get('resolved_execution_order_id') or meta.get('child_resolution_state') == 'terminal_no_child':
+                continue
+            checked_at = meta.get('child_check_at')
+            if isinstance(checked_at, (int, float)) and now - checked_at < cooldown_seconds:
+                continue
+            order_id = str(row['order_id'])
+            raw_id = order_id.removeprefix('algo:')
+            if not raw_id:
+                continue
+            queried += 1
+            try:
+                order = self.exchange.fetch_order(raw_id, self.symbol, params={'trigger': True})
+            except ccxt.OrderNotFound:
+                meta['child_check_at'] = now
+                self._update_order_link_metadata(order_id, meta)
+                continue
+            except Exception:
+                meta['child_check_at'] = now
+                self._update_order_link_metadata(order_id, meta)
+                continue
+            info = (order or {}).get('info') or {}
+            native_status = str(info.get('algoStatus') or info.get('state') or '').upper()
+            actual_id = extract_conditional_execution_order_id(order, self.exchange.id)
+            if actual_id:
+                register_order(
+                    self.scope,
+                    self.symbol,
+                    actual_id,
+                    self.config_id,
+                    row['role'],
+                    side=meta.get('side'),
+                    episode_id=meta.get('episode_id'),
+                    trigger_price=meta.get('trigger_price'),
+                    source=meta.get('source'),
+                    parent_algo_id=raw_id,
+                    exchange_channel='regular',
+                )
+                meta['resolved_execution_order_id'] = actual_id
+                meta['child_resolution_state'] = 'resolved'
+                meta['child_check_at'] = now
+                self._update_order_link_metadata(order_id, meta)
+                resolved += 1
+            elif native_status in {'CANCELED', 'CANCELLED', 'EXPIRED', 'REJECTED'}:
+                meta['child_resolution_state'] = 'terminal_no_child'
+                meta['child_check_at'] = now
+                self._update_order_link_metadata(order_id, meta)
+            else:
+                meta['child_check_at'] = now
+                self._update_order_link_metadata(order_id, meta)
+        return resolved
+
+    def _update_order_link_metadata(self, order_id: str, metadata: dict) -> None:
+        with get_db_conn() as conn:
+            lock_scope(conn, 'execution-source', self.scope, self.symbol)
+            conn.execute(
+                'UPDATE execution_order_links SET payload=%s WHERE account_scope=%s AND symbol=%s AND order_id=%s',
+                (json.dumps(metadata, default=str), self.scope, self.symbol, str(order_id)),
+            )
+            conn.commit()
+
     def _index_plan(self, owner, plan):
         indexed = False
         common = {

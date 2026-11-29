@@ -522,8 +522,9 @@ def _attached_real(action, config_id, symbol, cfg, operation_id, mt):
         result = {'contract_version': 3, 'receipt_version': 1, 'operation_id': operation_id, 'action': 'protect',
                 'status': 'pending' if plan.get('error') else 'submitted' if financial_ack_only.get() and live_legs else 'completed', 'side': action.side,
                 'protection_state': plan['state'], 'stop_loss': plan['stop_loss'], 'take_profit': plan['take_profit'],
+                'quantity_mode': 'all',
                 'order_ids': ['algo:' + str(item['id']) for item in live_legs],
-                **({'order_status': 'waiting_trigger', 'quantity_mode': 'all',
+                **({'order_status': 'waiting_trigger',
                     'filled_amount': 0 if all(type((item.get('acknowledgement') or {}).get('filled')) in {int, float}
                                               and item['acknowledgement']['filled'] == 0 for item in live_legs) else None}
                    if financial_ack_only.get() and live_legs else {}),

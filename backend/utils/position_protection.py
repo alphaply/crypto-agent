@@ -159,11 +159,28 @@ class PositionProtection:
                            **{**common_history, 'episode_id': record.get('origin_episode_id', plan.get('episode_id'))})
         for record in plan.get('legs', []):
             # Conditional/algo ID can differ from the actual execution order ID.
-            register_order(self.account_scope, plan['symbol'], record.get('execution_order_id') or record.get('id'),
-                           self.config_id, 'stop_loss' if record['kind'] == 'sl' else 'take_profit',
-                           refresh=False,
-                           trigger_price=record.get('trigger_price'), trigger_basis=plan.get('trigger_basis', 'last'),
-                           **common_history)
+            role = 'stop_loss' if record['kind'] == 'sl' else 'take_profit'
+            parent_id = record.get('id')
+            execution_id = record.get('execution_order_id')
+            if execution_id:
+                register_order(self.account_scope, plan['symbol'], execution_id,
+                               self.config_id, role,
+                               refresh=False,
+                               trigger_price=record.get('trigger_price'), trigger_basis=plan.get('trigger_basis', 'last'),
+                               exchange_channel='regular', parent_algo_id=parent_id,
+                               **common_history)
+                if parent_id and str(parent_id) != str(execution_id):
+                    register_order(self.account_scope, plan['symbol'], parent_id,
+                                   self.config_id, role,
+                                   refresh=False,
+                                   trigger_price=record.get('trigger_price'), trigger_basis=plan.get('trigger_basis', 'last'),
+                                   **common_history)
+            else:
+                register_order(self.account_scope, plan['symbol'], parent_id,
+                               self.config_id, role,
+                               refresh=False,
+                               trigger_price=record.get('trigger_price'), trigger_basis=plan.get('trigger_basis', 'last'),
+                               **common_history)
         if plan.get('exit_order'):
             register_order(self.account_scope, plan['symbol'], plan['exit_order'].get('id'), self.config_id,
                            plan.get('exit_reason', 'emergency_exit'), refresh=False, **common_history)
@@ -218,6 +235,7 @@ class PositionProtection:
             return None
         if not order or not order.get("id"):
             raise RuntimeError("Exchange returned no verifiable order ID")
+        from backend.utils.exit_orders import extract_conditional_execution_order_id
         record.update(id=str(order["id"]), status=order.get("status"),
                       filled=float(order.get("filled") or 0))
         info = order.get('info') or {}
@@ -232,11 +250,14 @@ class PositionProtection:
                 # Observed exchange facts may change; desired system prices
                 # remain on the plan. _ensure_leg replaces a deviating leg.
                 record['trigger_price'] = float(observed_trigger)
-        execution_id = info.get('actualOrderId')
-        if not execution_id and self.ex.id == 'okx':
-            execution_id = info.get('ordId')
-        if execution_id and str(execution_id) != '0':
-            record['execution_order_id'] = str(execution_id)
+        execution_id = extract_conditional_execution_order_id(order, self.ex.id)
+        if execution_id:
+            record['execution_order_id'] = execution_id
+        if trigger:
+            native_status = str(info.get('algoStatus') or info.get('state') or '').upper()
+            if native_status in {'TRIGGERED', 'TRIGGERING', 'FINISHED', 'EFFECTIVE'} and not execution_id:
+                record.update(status='open', triggered=True, fill_pending=True)
+                raise RuntimeError('Conditional order triggered; execution order identity is unverified')
         amendment = record.get('amendment')
         if amendment and amendment.get('state') == 'pending':
             matches = (order.get('price') is not None and order.get('amount') is not None
@@ -607,6 +628,11 @@ class PositionProtection:
                 # and require an eventually consistent GET to confirm it again.
                 result = result or {}
                 info = result.get('info') or {}
+                if trigger:
+                    from backend.utils.exit_orders import extract_conditional_execution_order_id
+                    execution_id = extract_conditional_execution_order_id(result, self.ex.id)
+                    if execution_id:
+                        record['execution_order_id'] = execution_id
                 same_order = str(result.get('id') or info.get('algoId') or '') == str(record['id'])
                 status = result.get('status')
                 if (same_order and trigger and self.ex.id in {'binance', 'binanceusdm'}
