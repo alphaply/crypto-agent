@@ -43,7 +43,8 @@ def new_position(config_id, mode, scope, event):
                 entered_quantity=0.0, remaining_quantity=0.0, realized_pnl_before_fees=0.0,
                 realized_net_pnl=0.0, fees_by_currency={}, currency=event['symbol'].split(':')[-1]
                 if ':' in event['symbol'] else event['symbol'].split('/')[-1],
-                complete=True, issues=[], events=[])
+                complete=True, issues=[], manual_override=False, manual_note=None,
+                override_type=None, unattributed_trade_ids=[], events=[])
 
 
 def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *, now_ms: int) -> list[dict]:
@@ -57,6 +58,7 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
                      e.get('timestamp_ms') or 0, e.get('sequence', 0), str(e['event_id'])))
     for source in ordered:
         event = dict(source)
+        event['unattributed'] = bool(event.get('unattributed', False))
         key = (event['symbol'], event['side'])
         identity = (*key, event['event_id'])
         if identity in seen or (event.get('timestamp_ms') is not None and event['timestamp_ms'] > now_ms):
@@ -70,10 +72,12 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
             row = new_position(config_id, mode, scope, event)
             row.update(_cost=0.0, _deferred_fee=0.0, _basis_known=True, _fees_known=True,
                        _gross=0.0, _net=0.0, _gross_known=True, _net_known=True,
-                       _quantity_known=True)
+                       _quantity_known=True, _unattributed_trade_ids=set())
             positions.append(row)
             if not isolated:
                 active[key] = row
+        if event['unattributed'] and event.get('trade_id'):
+            row['_unattributed_trade_ids'].add(str(event['trade_id']))
         issues = list(event.get('issues') or [])
         if isolated:
             issues.append('missing_execution_time')
@@ -208,6 +212,7 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
             row['_net_known'] = False
             event['realized_net_pnl'] = None
             row['status'] = 'unconfirmed'
+            row['closed_at'] = None
         event['issues'] = sorted(set(issues))
         row['issues'] = sorted(set(row['issues']) | set(issues))
         row['events'].append(event)
@@ -227,6 +232,7 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
         row['realized_net_pnl'] = row['_net'] if row['_net_known'] else None
         if 'missing_entry_history' in row['issues'] or 'unknown_execution' in row['issues']:
             row['entered_quantity'] = None
+        row['unattributed_trade_ids'] = sorted(row['_unattributed_trade_ids'])
         row['complete'] = not row['issues']
         if row['opened_at'] and row['status'] != 'unconfirmed':
             end = timestamp(row['closed_at']) if row['closed_at'] else now_ms

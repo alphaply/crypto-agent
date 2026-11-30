@@ -5,6 +5,7 @@ import { useTaskResource } from '../hooks/useTaskResource';
 import SpotTaskStatistics from './SpotTaskStatistics';
 import { usePreferences } from '../app/usePreferences';
 import ToolResultContent from './ToolResultContent';
+import { formatCurrencyAmount } from '../lib/historyPresentation';
 import './TaskHistory.css';
 
 const actions = {
@@ -153,8 +154,8 @@ export function TaskStatistics({ configId, refreshKey, mode }) {
           </div>
           <details className="task-metric-details">
             <summary>{zh ? '费用、完整精度与统计说明' : 'Fees, precision & definitions'}</summary>
-            <p>{zh ? '费前盈亏' : 'Gross PnL'}: {row.realized_pnl_before_fees ?? '—'} {row.currency} · {zh ? '扣费后' : 'Net'}: {row.realized_pnl_after_fees ?? '—'}</p>
-            <p>{zh ? '已记录手续费' : 'Recorded fees'}: {Object.entries(row.fees_by_currency || {}).map(([currency, value]) => `${value} ${currency}`).join(' · ') || '—'}</p>
+            <p>{zh ? '费前盈亏' : 'Gross PnL'}: {formatCurrencyAmount(row.realized_pnl_before_fees, row.currency)} {row.currency} · {zh ? '扣费后' : 'Net'}: {formatCurrencyAmount(row.realized_pnl_after_fees, row.currency)} {row.currency}</p>
+            <p>{zh ? '已记录手续费' : 'Recorded fees'}: {Object.entries(row.fees_by_currency || {}).map(([currency, value]) => `${formatCurrencyAmount(value, currency, { fee: true })} ${currency}`).join(' · ') || '—'}</p>
             <p>{zh ? `平仓成交订单 ${row.closed_orders ?? 0} · 盈利 ${row.winning_orders ?? 0} · 亏损 ${row.losing_orders ?? 0} · 保本 ${row.breakeven_orders ?? 0} · 未知 ${row.unknown_orders ?? 0}` : `Exit orders ${row.closed_orders ?? 0} · Wins ${row.winning_orders ?? 0} · Losses ${row.losing_orders ?? 0} · Flat ${row.breakeven_orders ?? 0} · Unknown ${row.unknown_orders ?? 0}`}</p>
             <p>{zh ? '全历史仅含本地已归属记录。胜率与盈亏比按平仓成交订单的已实现盈亏扣该单手续费计算；同单分批成交合并，按最后成交时间归期，不分摊开仓费。胜率为盈利单数 ÷ 盈亏明确的平仓成交单数（含保本）。多空比按开仓成交订单数，现货买入不作开空样本。取消率为该期间受理订单中已成功撤销的比例，失败和待核验的撤单不计成功。缺失不视为零。' : 'Attributed local history only. Exit orders group partial fills and use the last fill date; profit subtracts that exit order’s fees, without allocating entry fees. Win rate includes known breakeven orders. Long/short counts executed entries. Cancellation rate measures confirmed cancellations among orders accepted in the period. Failed or unverified attempts do not count as cancellations. Missing values are not zero.'}</p>
             <p>{zh ? '记录起点' : 'Recorded since'}: {statistics.coverage_start_ms ? new Date(statistics.coverage_start_ms).toLocaleString(zh ? 'zh-CN' : 'en-GB', { hour12: false }) : '—'} · {statistics.window_complete ? (zh ? '最近 7 天同步完整' : 'Last 7 days synchronized') : (zh ? '历史覆盖尚未确认完整' : 'History coverage unconfirmed')}</p>

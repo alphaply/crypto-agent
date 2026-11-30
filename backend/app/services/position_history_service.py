@@ -1,20 +1,26 @@
-"""Local evidence adapters for the position history and spot statistics APIs."""
+"""Local evidence adapters for the position history, manual overrides, and spot statistics APIs."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+from uuid import uuid4
 
 from backend import database
 from backend.config import config
-from backend.utils.position_history import build_positions, numeric, timestamp, iso_time
+from backend.database.position_overrides import (
+    delete_position_override,
+    list_position_overrides,
+    upsert_position_override,
+)
+from backend.utils.fill_classification import classify_fill
+from backend.utils.position_history import build_positions, iso_time, numeric, timestamp
 from backend.utils.spot_portfolio import get_config_symbols
-from backend.utils.spot_valuation import spot_orders, spot_fill_events
+from backend.utils.spot_valuation import spot_fill_events, spot_orders
 
 
 def _real_events(conn, config_id, symbols, scope, end_ms):
     from backend.utils.execution_cycles import reconstruct_cycles
-    from backend.utils.fill_classification import classify_fill
-    events = []
+
     rows = conn.execute('''SELECT f.*, l.role, l.payload AS metadata FROM execution_fills f
         LEFT JOIN execution_order_links l ON l.account_scope=f.account_scope
           AND l.symbol=f.symbol AND l.order_id=f.order_id
@@ -22,35 +28,83 @@ def _real_events(conn, config_id, symbols, scope, end_ms):
           AND (f.symbol=ANY(%s) OR split_part(f.symbol,':',1)=ANY(%s))
         ORDER BY f.timestamp_ms,LENGTH(f.trade_id),f.trade_id''',
         (config_id, scope, end_ms, symbols, [s for s in symbols if ':' not in s])).fetchall()
-    # Reuse the existing account-aware cycle audit to detect mixed ownership.
+
+    owned_keys = {(r['symbol'], str(r['trade_id'])) for r in rows}
+    # Reuse the existing account-aware cycle audit to detect mixed ownership and
+    # fetch external/unattributed fills that closed or modified an owned cycle so
+    # subsequent positions on the same symbol/side are not swallowed into it.
     foreign, incomplete, incomplete_trades = set(), set(), set()
+    external_trades_by_symbol: dict[str, set[str]] = {}
     for symbol in {r['symbol'] for r in rows}:
         cycles = reconstruct_cycles(config_id, 0, end_ms + 1, scope, symbol, read_conn=conn)
         for cycle in cycles['excluded_cycles'] + cycles['completed'] + cycles['open_cycles']:
             if cycle.get('incomplete'):
                 incomplete_trades.update((symbol, str(e['trade_id'])) for e in cycle['events'])
+            has_owned = any(e['owner_known'] for e in cycle['events'])
             if cycle.get('foreign_entry') or any(not e['owner_known'] for e in cycle['events']):
                 foreign.update((symbol, str(e['trade_id'])) for e in cycle['events'])
+            if has_owned:
+                for e in cycle['events']:
+                    key = (symbol, str(e['trade_id']))
+                    if not e['owner_known'] and key not in owned_keys:
+                        external_trades_by_symbol.setdefault(symbol, set()).add(str(e['trade_id']))
         if not cycles['scan_complete']:
             incomplete.add(symbol)
-    for index, row in enumerate(rows):
+
+    combined_rows = list(rows)
+    for symbol, trade_ids in external_trades_by_symbol.items():
+        if not trade_ids:
+            continue
+        extra_rows = conn.execute(
+            '''SELECT f.*, l.role, l.payload AS metadata FROM execution_fills f
+               LEFT JOIN execution_order_links l ON l.account_scope=f.account_scope
+                 AND l.symbol=f.symbol AND l.order_id=f.order_id
+               WHERE f.account_scope=%s AND f.symbol=%s AND f.trade_id=ANY(%s)
+               ORDER BY f.timestamp_ms, LENGTH(f.trade_id), f.trade_id''',
+            (scope, symbol, sorted(trade_ids)),
+        ).fetchall()
+        combined_rows.extend(extra_rows)
+
+    deduped = {}
+    for row in combined_rows:
+        deduped.setdefault((row['symbol'], str(row['trade_id'])), row)
+    ordered_rows = sorted(
+        deduped.values(),
+        key=lambda r: (r['timestamp_ms'] or 0, len(str(r['trade_id'])), str(r['trade_id'])),
+    )
+
+    events = []
+    for index, row in enumerate(ordered_rows):
         payload, metadata = json.loads(row['payload']), json.loads(row['metadata'] or '{}')
         role, side = classify_fill(payload, metadata, row['role'])
+        key = (row['symbol'], str(row['trade_id']))
+        is_external = key not in owned_keys
         issues = []
-        if (row['symbol'], str(row['trade_id'])) in foreign:
+        if is_external or key in foreign:
             issues.append('foreign_activity')
-        if row['symbol'] in incomplete or (row['symbol'], str(row['trade_id'])) in incomplete_trades:
+        if row['symbol'] in incomplete or key in incomplete_trades:
             issues.append('history_incomplete')
         if not role or side not in {'LONG', 'SHORT'}:
             issues.append('unknown_execution')
-        events.append(dict(event_id=f"trade:{row['trade_id']}", trade_id=str(row['trade_id']),
-            order_id=row['order_id'], symbol=row['symbol'], side=side or 'UNKNOWN',
+        events.append(dict(
+            event_id=f"trade:{row['trade_id']}",
+            trade_id=str(row['trade_id']),
+            order_id=row['order_id'],
+            symbol=row['symbol'],
+            side=side or 'UNKNOWN',
             kind='entry' if role == 'entry' else 'exit' if role else 'unknown',
-            timestamp_ms=row['timestamp_ms'], sequence=index,
-            quantity=numeric(payload.get('base_amount', payload.get('amount'))), price=numeric(payload.get('price')),
+            timestamp_ms=row['timestamp_ms'],
+            sequence=index,
+            quantity=numeric(payload.get('base_amount', payload.get('amount'))),
+            price=numeric(payload.get('price')),
             pnl=numeric(payload.get('realized_pnl')) if role != 'entry' else 0.0,
             fees=payload.get('fees') or ([payload['fee']] if payload.get('fee') else []),
-            source='execution_fills', reason=metadata.get('reason'), issues=issues, is_fill=True))
+            source='execution_fills_external' if is_external else 'execution_fills',
+            reason=metadata.get('reason'),
+            issues=issues,
+            is_fill=True,
+            unattributed=is_external and row['config_id'] is None,
+        ))
     return events
 
 
@@ -132,7 +186,7 @@ def _spot_events(conn, config_id, symbols, cfg):
             revisions.append(dict(current))
         if symbol == cfg.get('symbol') and numeric(cfg.get('initial_qty')):
             quantity = numeric(cfg['initial_qty'])
-            cost = quantity * numeric(cfg['manual_avg_cost']) if numeric(cfg.get('manual_avg_cost')) else numeric(cfg.get('initial_cost'))
+            cost = quantity * numeric(cfg['manual_avg_cost']) if numeric(cfg['manual_avg_cost']) else numeric(cfg['initial_cost'])
             # A legacy baseline has no start time; it is not a historical buy.
             events.append(dict(event_id='legacy-basis', symbol=symbol, side='SPOT', kind='calibration',
                 timestamp_ms=None, quantity=quantity, cost=cost, fees=[], is_fill=False, source='legacy_basis', initial=True))
@@ -152,7 +206,183 @@ def _spot_events(conn, config_id, symbols, cfg):
     return events, invested, errors
 
 
-def read_position_history(config_id: str, *, cfg=None, now=None) -> dict:
+def _quote_currency(symbol: str | None) -> str:
+    if not symbol:
+        return 'USDT'
+    if ':' in symbol:
+        return symbol.split(':')[-1]
+    if '/' in symbol:
+        return symbol.split('/')[-1]
+    return 'USDT'
+
+
+def _compute_net_from_gross_and_fees(gross: float | None, fees: dict[str, float], currency: str | None) -> float | None:
+    if gross is None or not currency:
+        return None
+    if set(fees) - {currency}:
+        return None
+    return gross - fees.get(currency, 0.0)
+
+
+def _normalize_iso_timestamp(value: str | None) -> str | None:
+    if value is None or str(value).strip() == '':
+        return None
+    ms = timestamp(value)
+    if ms is None:
+        raise ValueError(f'Invalid timestamp: {value}')
+    return iso_time(ms)
+
+
+def _holding_seconds(opened_at: str | None, closed_at: str | None, status: str, end_ms: int) -> float | None:
+    start_ms = timestamp(opened_at)
+    if start_ms is None:
+        return None
+    if closed_at:
+        end = timestamp(closed_at)
+        return max(0.0, (end - start_ms) / 1000) if end is not None else None
+    if status == 'open':
+        return max(0.0, (end_ms - start_ms) / 1000)
+    return None
+
+
+def _apply_edit_override(pos: dict, override: dict, end_ms: int) -> dict:
+    updated = dict(pos)
+    for field in ('symbol', 'side', 'status', 'opened_at', 'closed_at', 'currency'):
+        if override.get(field) is not None:
+            updated[field] = override[field]
+    for field in ('entered_quantity', 'remaining_quantity', 'realized_pnl_before_fees'):
+        if override.get(field) is not None:
+            updated[field] = override[field]
+    if override.get('fees_by_currency') is not None:
+        updated['fees_by_currency'] = dict(override['fees_by_currency'])
+    if override.get('realized_net_pnl') is not None:
+        updated['realized_net_pnl'] = override['realized_net_pnl']
+    elif override.get('realized_pnl_before_fees') is not None or override.get('fees_by_currency') is not None:
+        updated['realized_net_pnl'] = _compute_net_from_gross_and_fees(
+            updated.get('realized_pnl_before_fees'),
+            updated.get('fees_by_currency') or {},
+            updated.get('currency'),
+        )
+    if updated['status'] == 'closed' and updated.get('remaining_quantity') is None:
+        updated['remaining_quantity'] = 0.0
+    updated['holding_seconds'] = _holding_seconds(
+        updated.get('opened_at'), updated.get('closed_at'), updated.get('status'), end_ms
+    )
+    updated['last_event_at'] = updated.get('closed_at') or updated.get('opened_at') or updated.get('last_event_at')
+    updated['manual_override'] = True
+    updated['override_type'] = 'edit'
+    updated['manual_note'] = override.get('note')
+    if updated['status'] != 'unconfirmed':
+        updated['issues'] = []
+        updated['complete'] = True
+    else:
+        updated['complete'] = False
+    return updated
+
+
+def _build_manual_position(config_id: str, mode: str, symbols: list[str], override: dict, end_ms: int) -> dict:
+    symbol = override.get('symbol') or (symbols[0] if symbols else 'BTC/USDT')
+    currency = override.get('currency') or _quote_currency(symbol)
+    status = override.get('status') or 'closed'
+    side = override.get('side') or ('SPOT' if mode == 'SPOT_DCA' else 'SHORT')
+    opened_at = override.get('opened_at')
+    closed_at = override.get('closed_at')
+    entered_quantity = override.get('entered_quantity')
+    remaining_quantity = (
+        override['remaining_quantity']
+        if override.get('remaining_quantity') is not None
+        else (0.0 if status == 'closed' else entered_quantity)
+    )
+    gross = override.get('realized_pnl_before_fees')
+    fees = dict(override.get('fees_by_currency') or {})
+    net = (
+        override['realized_net_pnl']
+        if override.get('realized_net_pnl') is not None
+        else _compute_net_from_gross_and_fees(gross, fees, currency)
+    )
+    last_event_at = closed_at or opened_at or override.get('updated_at')
+    position_id = override['position_id']
+    event = dict(
+        event_id=f'manual:{position_id}',
+        kind='calibration',
+        timestamp=last_event_at,
+        trade_id=None,
+        order_id=None,
+        quantity=entered_quantity,
+        price=None,
+        quantity_before=0.0,
+        quantity_after=remaining_quantity,
+        realized_pnl_before_fees=gross,
+        realized_net_pnl=net,
+        fees=[dict(cost=amount, currency=cur) for cur, amount in fees.items()],
+        source='manual_position',
+        reason=override.get('note') or '手动补充持仓记录',
+        issues=[],
+        is_fill=False,
+        unattributed=False,
+    )
+    return dict(
+        position_id=position_id,
+        config_id=config_id,
+        mode=mode,
+        symbol=symbol,
+        side=side,
+        status=status,
+        opened_at=opened_at,
+        closed_at=closed_at,
+        last_event_at=last_event_at,
+        holding_seconds=_holding_seconds(opened_at, closed_at, status, end_ms),
+        entered_quantity=entered_quantity,
+        remaining_quantity=remaining_quantity,
+        realized_pnl_before_fees=gross,
+        realized_net_pnl=net,
+        currency=currency,
+        fees_by_currency=fees,
+        complete=status != 'unconfirmed',
+        issues=[],
+        manual_override=True,
+        manual_note=override.get('note'),
+        override_type='manual',
+        unattributed_trade_ids=[],
+        events=[event],
+    )
+
+
+def _apply_position_overrides(positions: list[dict], overrides: dict[str, dict], *,
+                              config_id: str, mode: str, symbols: list[str], end_ms: int) -> list[dict]:
+    if not overrides:
+        return positions
+    merged = []
+    seen_ids = set()
+    for pos in positions:
+        pid = pos['position_id']
+        ov = overrides.get(pid)
+        if not ov:
+            merged.append(pos)
+            continue
+        seen_ids.add(pid)
+        if ov['override_type'] == 'hidden':
+            continue
+        if ov['override_type'] == 'edit':
+            merged.append(_apply_edit_override(pos, ov, end_ms))
+        else:
+            merged.append(_build_manual_position(config_id, mode, symbols, ov, end_ms))
+    for pid, ov in overrides.items():
+        if pid in seen_ids or ov['override_type'] != 'manual':
+            continue
+        merged.append(_build_manual_position(config_id, mode, symbols, ov, end_ms))
+    return sorted(
+        merged,
+        key=lambda r: (
+            r['status'] == 'open',
+            timestamp(r.get('last_event_at')) or timestamp(r.get('closed_at')) or timestamp(r.get('opened_at')) or 0,
+            r['position_id'],
+        ),
+        reverse=True,
+    )
+
+
+def read_position_history(config_id: str, *, cfg=None, now=None, include_base: bool = False) -> dict:
     cfg = cfg or config.get_config_by_id(config_id)
     if not cfg:
         raise FileNotFoundError('Config not found')
@@ -173,10 +403,27 @@ def read_position_history(config_id: str, *, cfg=None, now=None) -> dict:
             events, invested, errors = _spot_events(conn, config_id, symbols, cfg)
         else:
             events = _mock_events(conn, config_id, symbols)
-    positions = build_positions(config_id, mode, scope, events, now_ms=end_ms)
-    return dict(config_id=config_id, mode=mode, symbols=symbols, as_of=iso_time(end_ms),
-                history_scope='all_recorded_task', positions=positions, invested=invested, errors=errors,
-                complete=not errors and all(p['complete'] for p in positions))
+        overrides = list_position_overrides(config_id, conn=conn)
+    base_positions = build_positions(config_id, mode, scope, events, now_ms=end_ms)
+    positions = _apply_position_overrides(
+        base_positions, overrides, config_id=config_id, mode=mode, symbols=symbols, end_ms=end_ms
+    )
+    all_symbols = sorted(set(symbols) | {p['symbol'] for p in positions if p.get('symbol')})
+    payload = dict(
+        config_id=config_id,
+        mode=mode,
+        symbols=all_symbols,
+        as_of=iso_time(end_ms),
+        history_scope='all_recorded_task',
+        positions=positions,
+        invested=invested,
+        errors=errors,
+        complete=not errors and all(p['complete'] for p in positions),
+    )
+    if include_base:
+        payload['base_positions'] = base_positions
+        payload['overrides'] = overrides
+    return payload
 
 
 def position_page(config_id: str, *, symbol=None, status=None, page=1, per_page=20) -> dict:
@@ -194,6 +441,134 @@ def position_detail(config_id: str, position_id: str) -> dict:
     if row is None:
         raise FileNotFoundError('Position not found in this task')
     return dict(success=True, position=row, as_of=data['as_of'])
+
+
+def _validate_override_fields(payload: dict) -> dict:
+    cleaned = dict(payload)
+    cleaned['opened_at'] = _normalize_iso_timestamp(payload.get('opened_at'))
+    cleaned['closed_at'] = _normalize_iso_timestamp(payload.get('closed_at'))
+    if cleaned['opened_at'] and cleaned['closed_at'] and timestamp(cleaned['closed_at']) < timestamp(cleaned['opened_at']):
+        raise ValueError('Closed time must not be earlier than opened time')
+    for field in ('entered_quantity', 'remaining_quantity'):
+        val = cleaned.get(field)
+        if val is not None and (numeric(val) is None or numeric(val) < 0):
+            raise ValueError(f'{field} must be a non-negative finite number')
+    for field in ('realized_pnl_before_fees', 'realized_net_pnl'):
+        val = cleaned.get(field)
+        if val is not None and numeric(val) is None:
+            raise ValueError(f'{field} must be a finite number')
+    fees = cleaned.get('fees_by_currency')
+    if fees is not None:
+        normalized_fees = {}
+        for cur, amt in fees.items():
+            code = str(cur or '').strip().upper()
+            num = numeric(amt)
+            if not code or num is None:
+                raise ValueError('Fee currency and amount must be valid')
+            normalized_fees[code] = num
+        cleaned['fees_by_currency'] = normalized_fees
+    return cleaned
+
+
+def save_position_override(config_id: str, position_id: str, payload: dict) -> dict:
+    cfg = config.get_config_by_id(config_id)
+    if not cfg:
+        raise FileNotFoundError('Config not found')
+    existing = read_position_history(config_id, cfg=cfg, include_base=True)
+    known_ids = {p['position_id'] for p in existing['base_positions']} | set(existing['overrides'].keys())
+    if position_id not in known_ids:
+        raise FileNotFoundError('Position not found in this task')
+    cleaned = _validate_override_fields(payload)
+    if existing['overrides'].get(position_id, {}).get('override_type') == 'manual' and cleaned.get('override_type') == 'edit':
+        cleaned['override_type'] = 'manual'
+    upsert_position_override(config_id, position_id, cleaned)
+    if cleaned['override_type'] == 'hidden':
+        return {'success': True, 'hidden': True, 'position_id': position_id}
+    return position_detail(config_id, position_id)
+
+
+def create_manual_position(config_id: str, payload: dict) -> dict:
+    cfg = config.get_config_by_id(config_id)
+    if not cfg:
+        raise FileNotFoundError('Config not found')
+    cleaned = _validate_override_fields({**payload, 'override_type': 'manual'})
+    cleaned['currency'] = cleaned.get('currency') or _quote_currency(cleaned.get('symbol'))
+    position_id = f'manual:{uuid4().hex}'
+    upsert_position_override(config_id, position_id, cleaned)
+    return position_detail(config_id, position_id)
+
+
+def remove_position_override(config_id: str, position_id: str) -> dict:
+    cfg = config.get_config_by_id(config_id)
+    if not cfg:
+        raise FileNotFoundError('Config not found')
+    deleted = delete_position_override(config_id, position_id)
+    if not deleted:
+        raise FileNotFoundError('Manual override not found for this position')
+    return {'success': True, 'deleted': True, 'position_id': position_id}
+
+
+def claim_unattributed_position_fills(config_id: str, position_id: str) -> dict:
+    cfg = config.get_config_by_id(config_id)
+    if not cfg:
+        raise FileNotFoundError('Config not found')
+    if cfg.get('mode') != 'REAL':
+        raise ValueError('Only real-trading positions support claiming unattributed fills')
+    detail = position_detail(config_id, position_id)['position']
+    trade_ids = list(detail.get('unattributed_trade_ids') or [])
+    if not trade_ids:
+        raise ValueError('No unattributed fills found for this position')
+
+    from backend.storage import lock_scope
+    from backend.utils.execution_history_work import request_history
+    from backend.utils.trade_evidence import configured_account_scope
+
+    scope = configured_account_scope(config_id)
+    symbol = detail['symbol']
+    side = detail['side']
+    with database.get_db_conn() as conn:
+        lock_scope(conn, 'execution-source', scope, symbol)
+        rows = conn.execute(
+            '''SELECT trade_id, order_id, payload FROM execution_fills
+               WHERE account_scope=%s AND symbol=%s AND trade_id=ANY(%s) AND config_id IS NULL''',
+            (scope, symbol, trade_ids),
+        ).fetchall()
+        if not rows:
+            raise ValueError('Target fills have already been attributed')
+        claimed_ids = [str(r['trade_id']) for r in rows]
+        conn.execute(
+            '''UPDATE execution_fills SET config_id=%s
+               WHERE account_scope=%s AND symbol=%s AND trade_id=ANY(%s) AND config_id IS NULL''',
+            (config_id, scope, symbol, claimed_ids),
+        )
+        for row in rows:
+            order_id = str(row['order_id'] or '').strip()
+            if not order_id:
+                continue
+            existing_link = conn.execute(
+                'SELECT 1 FROM execution_order_links WHERE account_scope=%s AND symbol=%s AND order_id=%s',
+                (scope, symbol, order_id),
+            ).fetchone()
+            if existing_link:
+                continue
+            fill_payload = json.loads(row['payload'] or '{}')
+            action = str(fill_payload.get('side') or '').lower()
+            role = 'entry' if (action == 'buy') == (side == 'LONG') else 'agent_exit'
+            conn.execute(
+                '''INSERT INTO execution_order_links(account_scope,symbol,order_id,config_id,role,payload)
+                   VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(account_scope,symbol,order_id) DO NOTHING''',
+                (
+                    scope,
+                    symbol,
+                    order_id,
+                    config_id,
+                    role,
+                    json.dumps({'side': side, 'source': 'manual_claim', 'exchange_channel': 'regular'}),
+                ),
+            )
+        request_history(config_id, scope, symbol, conn=conn)
+        conn.commit()
+    return {'success': True, 'claimed_count': len(claimed_ids), 'claimed_trade_ids': claimed_ids}
 
 
 def spot_statistics(config_id: str, *, cfg=None, now=None) -> dict:

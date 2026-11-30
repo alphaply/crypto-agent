@@ -290,6 +290,7 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
   const independentExits = exitMode === 'independent_exits';
 
   const [activeView, setActiveView] = useState('overview');
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [editingMemory, setEditingMemory] = useState(null);
   const [memoryEditText, setMemoryEditText] = useState('');
   const [memorySaving, setMemorySaving] = useState(false);
@@ -770,11 +771,11 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
             {shortMemories.length > 1 && <Card className="panel-card" title={locale === 'zh' ? '历史记忆版本' : 'Previous memory versions'}>{shortMemories.slice(1).map(memory => <details className="content-disclosure" key={memory.id || memory.bucket_start}><summary>{memory.created_at} · v{memory.version || '—'}</summary><div className="memory-reading"><MarkdownBlock content={memory.market_summary || ''} /></div><MemoryExecutionSnapshot memory={memory} authenticated={authenticated} locale={locale} /></details>)}</Card>}
           </div> },
           ...(authenticated ? [
-            { key: 'stats', label: locale === 'zh' ? '任务统计' : 'Statistics', children: <div className="agent-view-stack"><TaskStatistics configId={agent.config_id} mode={agent.mode} refreshKey={refreshKey} /></div> },
+            { key: 'stats', label: locale === 'zh' ? '任务统计' : 'Statistics', children: <div className="agent-view-stack"><TaskStatistics configId={agent.config_id} mode={agent.mode} refreshKey={`${refreshKey}:${historyRevision}`} /></div> },
           ] : []),
           { key: 'history', label: locale === 'zh' ? '历史记录' : 'History', children: <Tabs className="workspace-history-tabs" defaultActiveKey={authenticated ? 'positions' : 'orders'} items={[
             ...(authenticated ? [
-              { key: 'positions', label: locale === 'zh' ? '持仓历史' : 'Positions', children: <PositionHistory configId={agent.config_id} refreshKey={refreshKey} /> },
+              { key: 'positions', label: locale === 'zh' ? '持仓历史' : 'Positions', children: <PositionHistory configId={agent.config_id} refreshKey={`${refreshKey}:${historyRevision}`} onMutate={() => setHistoryRevision((v) => v + 1)} /> },
               { key: 'operations', label: locale === 'zh' ? '操作记录' : 'Operations', children: <TradeCallHistory configId={agent.config_id} refreshKey={refreshKey} /> },
             ] : []),
             { key: 'orders', label: locale === 'zh' ? '订单记录' : 'Orders', children: recentOrdersPanel },

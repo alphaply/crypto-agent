@@ -5,7 +5,12 @@ from fastapi.responses import Response
 
 from backend.app.core.deps import get_current_user
 from backend.app.schemas.decision_memory import RetryDecisionMemoryRequest
-from backend.app.schemas.position_history import PositionPage, PositionDetailResponse
+from backend.app.schemas.position_history import (
+    ManualPositionCreateRequest,
+    PositionDetailResponse,
+    PositionOverrideRequest,
+    PositionPage,
+)
 from backend.app.services.decision_memory_service import projection_status, retry_failed_projections
 from backend.app.schemas.payloads import (
     CleanHistoryRequest,
@@ -61,6 +66,50 @@ def position_history_detail(position_id: str, config_id: str, _: dict = Depends(
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.post('/positions', response_model=PositionDetailResponse)
+def create_manual_position_history(payload: ManualPositionCreateRequest, _: dict = Depends(get_current_user)):
+    from backend.app.services.position_history_service import create_manual_position
+    try:
+        return create_manual_position(payload.config_id, payload.model_dump(exclude={'config_id'}))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.put('/positions/{position_id}')
+def update_position_history_override(position_id: str, payload: PositionOverrideRequest, _: dict = Depends(get_current_user)):
+    from backend.app.services.position_history_service import save_position_override
+    try:
+        return save_position_override(payload.config_id, position_id, payload.model_dump(exclude={'config_id'}))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.delete('/positions/{position_id}')
+def delete_position_history_override(position_id: str, config_id: str, _: dict = Depends(get_current_user)):
+    from backend.app.services.position_history_service import remove_position_override
+    try:
+        return remove_position_override(config_id, position_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post('/positions/{position_id}/claim-fills')
+def claim_position_unattributed_fills(position_id: str, config_id: str, _: dict = Depends(get_current_user)):
+    from backend.app.services.position_history_service import claim_unattributed_position_fills
+    try:
+        return claim_unattributed_position_fills(config_id, position_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get('/trade-calls')

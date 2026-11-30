@@ -120,6 +120,7 @@ def summarize_history(fills: list[dict], cycles: list[dict], *, since_ms: int, e
                 breakeven_orders=len(nets)-len(wins)-len(losses), unknown_orders=unknown_orders,
                 win_rate=len(wins)/len(nets)*100 if nets else None,
                 profit_loss_ratio=(sum(wins)/len(wins))/abs(sum(losses)/len(losses)) if wins and losses else None,
+                _win_sum=sum(wins), _loss_sum=sum(losses),
                 ratio_status='ready' if wins and losses else 'no_exit_orders' if not outcomes else 'incomplete_fees' if unknown_orders else 'no_loss_samples' if wins else 'no_win_samples' if losses else 'breakeven_only',
                 realized_pnl_before_fees=gross if selected and not missing_pnl and currency else None,
                 realized_pnl_after_fees=gross-fees.get(currency,0) if net_available else None,
@@ -307,6 +308,306 @@ def _is_sync_window_complete(sync: list[dict], symbols: list[str], beginning: in
     )
 
 
+def _pos_ms(value):
+    return stamp_ms(value) if value else None
+
+
+def _in_window_ms(when: int | None, since_ms: int, end_ms: int) -> bool:
+    return since_ms == 0 if when is None else since_ms <= when < end_ms
+
+
+def _owned_base_contribution(base_pos: dict, *, since_ms: int, end_ms: int, currency: str | None) -> dict:
+    """Inspect how much a base auto-built position already contributed to summarize_history."""
+    events = base_pos.get('events') or []
+    owned_events = [e for e in events if e.get('source') != 'execution_fills_external']
+    in_period = [e for e in owned_events if _in_window_ms(e.get('timestamp_ms'), since_ms, end_ms)]
+    entry_orders = {
+        e.get('order_id') or e.get('event_id')
+        for e in owned_events
+        if e.get('kind') in {'entry', 'add'} and (number(e.get('quantity')) or 0) > 0
+        and _in_window_ms(e.get('timestamp_ms'), since_ms, end_ms)
+    }
+    gross = 0.0
+    missing_pnl = 0
+    missing_fee = 0
+    fees: dict[str, float] = {}
+    for ev in in_period:
+        pnl = number(ev.get('realized_pnl_before_fees'))
+        if pnl is None and ev.get('kind') in {'entry', 'add'}:
+            pnl = 0.0
+        if pnl is None:
+            missing_pnl += 1
+        else:
+            gross += pnl
+        parts = ev.get('fees') or []
+        if not parts:
+            missing_fee += 1
+        for fee in parts:
+            cost = number(fee.get('cost'))
+            cur = fee.get('currency')
+            if cost is None or not cur:
+                missing_fee += 1
+            else:
+                fees[cur] = fees.get(cur, 0.0) + cost
+
+    exit_orders = {}
+    for ev in owned_events:
+        if ev.get('kind') not in {'exit', 'reduce', 'close'} or not (number(ev.get('quantity')) or 0) > 0:
+            continue
+        when = ev.get('timestamp_ms')
+        if when is not None and when >= end_ms:
+            continue
+        oid = ev.get('order_id') or ev.get('event_id')
+        item = exit_orders.setdefault(oid, dict(timestamp_ms=None, net=0.0, valid=True))
+        if when is not None:
+            item['timestamp_ms'] = max(item['timestamp_ms'] or 0, when)
+        pnl = number(ev.get('realized_pnl_before_fees'))
+        parts = ev.get('fees') or []
+        if pnl is None or not parts:
+            item['valid'] = False
+            continue
+        item['net'] += pnl
+        for fee in parts:
+            cost = number(fee.get('cost'))
+            cur = fee.get('currency')
+            if cost is None or not cur or not currency or cur != currency:
+                item['valid'] = False
+                break
+            item['net'] -= cost
+    period_exits = [
+        r for r in exit_orders.values()
+        if (since_ms == 0 if r['timestamp_ms'] is None else since_ms <= r['timestamp_ms'] < end_ms)
+    ]
+    valid_nets = [r['net'] for r in period_exits if r['valid']]
+    return dict(
+        open_count=len(entry_orders),
+        side=base_pos.get('side'),
+        gross=gross if in_period and missing_pnl == 0 else None,
+        known_gross=gross,
+        missing_pnl=missing_pnl,
+        missing_fee=missing_fee,
+        fees=fees,
+        closed_orders=len(period_exits),
+        valid_nets=valid_nets,
+        unknown_orders=len(period_exits) - len(valid_nets),
+    )
+
+
+def _apply_position_overrides_to_period(
+    row: dict,
+    base_positions: list[dict],
+    final_positions: list[dict],
+    overrides: dict[str, dict],
+    *,
+    since_ms: int,
+    end_ms: int,
+    currency: str | None,
+) -> dict:
+    if not overrides:
+        return row
+    base_by_id = {p['position_id']: p for p in base_positions}
+    final_by_id = {p['position_id']: p for p in final_positions}
+
+    fees = dict(row.get('fees_by_currency') or {})
+    gross = row.get('realized_pnl_before_fees')
+    missing_pnl = row.get('missing_pnl_count', 0)
+    missing_fee = row.get('missing_fee_count', 0)
+    open_count = row.get('open_count', 0)
+    long_count = row.get('long_count', 0)
+    short_count = row.get('short_count', 0)
+    buy_count = row.get('buy_count', 0)
+    win_count = row.get('winning_orders', 0)
+    loss_count = row.get('losing_orders', 0)
+    breakeven_count = row.get('breakeven_orders', 0)
+    closed_orders = row.get('closed_orders', 0)
+    unknown_orders = row.get('unknown_orders', 0)
+    win_sum = float(row.get('_win_sum') or 0.0)
+    loss_sum = float(row.get('_loss_sum') or 0.0)
+    net_override_delta = 0.0
+
+    def _add_net(net_val: float):
+        nonlocal win_count, loss_count, breakeven_count, win_sum, loss_sum
+        if net_val > 1e-10:
+            win_count += 1
+            win_sum += net_val
+        elif net_val < -1e-10:
+            loss_count += 1
+            loss_sum += net_val
+        else:
+            breakeven_count += 1
+
+    def _remove_net(net_val: float):
+        nonlocal win_count, loss_count, breakeven_count, win_sum, loss_sum
+        if net_val > 1e-10 and win_count > 0:
+            win_count -= 1
+            win_sum -= net_val
+        elif net_val < -1e-10 and loss_count > 0:
+            loss_count -= 1
+            loss_sum -= net_val
+        elif abs(net_val) <= 1e-10 and breakeven_count > 0:
+            breakeven_count -= 1
+
+    for pid, ov in overrides.items():
+        otype = ov.get('override_type')
+        base_pos = base_by_id.get(pid)
+        final_pos = final_by_id.get(pid)
+
+        if otype == 'manual' and final_pos is not None:
+            open_ms = _pos_ms(final_pos.get('opened_at')) or _pos_ms(final_pos.get('closed_at'))
+            if _in_window_ms(open_ms, since_ms, end_ms):
+                open_count += 1
+                side = final_pos.get('side')
+                if side == 'LONG':
+                    long_count += 1
+                elif side == 'SHORT':
+                    short_count += 1
+                elif side == 'SPOT':
+                    buy_count += 1
+            close_ms = _pos_ms(final_pos.get('closed_at')) or _pos_ms(final_pos.get('last_event_at')) or open_ms
+            if final_pos.get('status') == 'closed' and _in_window_ms(close_ms, since_ms, end_ms):
+                pos_gross = number(final_pos.get('realized_pnl_before_fees'))
+                pos_fees = final_pos.get('fees_by_currency') or {}
+                pos_net = number(final_pos.get('realized_net_pnl'))
+                if pos_gross is not None and currency:
+                    gross = (gross or 0.0) + pos_gross
+                elif pos_net is not None and currency:
+                    net_override_delta += pos_net
+                for cur, amt in pos_fees.items():
+                    fees[cur] = fees.get(cur, 0.0) + amt
+                closed_orders += 1
+                if pos_net is not None:
+                    _add_net(pos_net)
+                else:
+                    unknown_orders += 1
+            continue
+
+        if base_pos is None:
+            continue
+        base_c = _owned_base_contribution(base_pos, since_ms=since_ms, end_ms=end_ms, currency=currency)
+
+        if otype == 'hidden':
+            if base_c['open_count']:
+                open_count = max(0, open_count - base_c['open_count'])
+                if base_c['side'] == 'LONG':
+                    long_count = max(0, long_count - base_c['open_count'])
+                elif base_c['side'] == 'SHORT':
+                    short_count = max(0, short_count - base_c['open_count'])
+            if gross is not None:
+                gross -= base_c['known_gross']
+            for cur, amt in base_c['fees'].items():
+                remaining_fee = fees.get(cur, 0.0) - amt
+                if remaining_fee <= 1e-12:
+                    fees.pop(cur, None)
+                else:
+                    fees[cur] = remaining_fee
+            missing_pnl = max(0, missing_pnl - base_c['missing_pnl'])
+            missing_fee = max(0, missing_fee - base_c['missing_fee'])
+            closed_orders = max(0, closed_orders - base_c['closed_orders'])
+            unknown_orders = max(0, unknown_orders - base_c['unknown_orders'])
+            for net_val in base_c['valid_nets']:
+                _remove_net(net_val)
+            continue
+
+        if otype == 'edit' and final_pos is not None:
+            close_ms = _pos_ms(final_pos.get('closed_at')) or _pos_ms(final_pos.get('last_event_at')) or _pos_ms(final_pos.get('opened_at'))
+            in_close_window = _in_window_ms(close_ms, since_ms, end_ms)
+            open_ms = _pos_ms(final_pos.get('opened_at')) or close_ms
+            if _in_window_ms(open_ms, since_ms, end_ms) and final_pos.get('side') != base_c['side'] and base_c['open_count']:
+                if base_c['side'] == 'LONG':
+                    long_count = max(0, long_count - base_c['open_count'])
+                elif base_c['side'] == 'SHORT':
+                    short_count = max(0, short_count - base_c['open_count'])
+                if final_pos.get('side') == 'LONG':
+                    long_count += base_c['open_count']
+                elif final_pos.get('side') == 'SHORT':
+                    short_count += base_c['open_count']
+            if in_close_window:
+                if ov.get('realized_pnl_before_fees') is not None and currency:
+                    gross = (gross or 0.0) - base_c['known_gross'] + float(final_pos['realized_pnl_before_fees'])
+                    missing_pnl = max(0, missing_pnl - base_c['missing_pnl'])
+                elif ov.get('realized_net_pnl') is not None and currency:
+                    base_net = sum(base_c['valid_nets'])
+                    net_override_delta += float(final_pos['realized_net_pnl']) - base_net
+                if ov.get('fees_by_currency') is not None:
+                    for cur, amt in base_c['fees'].items():
+                        remaining_fee = fees.get(cur, 0.0) - amt
+                        if remaining_fee <= 1e-12:
+                            fees.pop(cur, None)
+                        else:
+                            fees[cur] = remaining_fee
+                    for cur, amt in (final_pos.get('fees_by_currency') or {}).items():
+                        fees[cur] = fees.get(cur, 0.0) + amt
+                    missing_fee = max(0, missing_fee - base_c['missing_fee'])
+                if final_pos.get('status') == 'closed':
+                    closed_orders = max(0, closed_orders - base_c['closed_orders']) + 1
+                    unknown_orders = max(0, unknown_orders - base_c['unknown_orders'])
+                    for net_val in base_c['valid_nets']:
+                        _remove_net(net_val)
+                    pos_net = number(final_pos.get('realized_net_pnl'))
+                    if pos_net is not None:
+                        _add_net(pos_net)
+                    else:
+                        unknown_orders += 1
+
+    known_orders = win_count + loss_count + breakeven_count
+    win_rate = win_count / known_orders * 100 if known_orders else None
+    profit_loss_ratio = ((win_sum / win_count) / abs(loss_sum / loss_count)) if win_count and loss_count else None
+    ratio_status = (
+        'ready' if win_count and loss_count
+        else 'no_exit_orders' if not closed_orders
+        else 'incomplete_fees' if unknown_orders
+        else 'no_loss_samples' if win_count
+        else 'no_win_samples' if loss_count
+        else 'breakeven_only'
+    )
+    net_available = bool(currency) and gross is not None and missing_pnl == 0 and missing_fee == 0 and not (set(fees) - {currency})
+    net_pnl = (gross - fees.get(currency, 0.0) + net_override_delta) if net_available else (
+        net_override_delta if (currency and abs(net_override_delta) > 1e-12 and gross is None) else None
+    )
+    long_pct = long_count / (long_count + short_count) * 100 if (long_count + short_count) else None
+    short_pct = short_count / (long_count + short_count) * 100 if (long_count + short_count) else None
+
+    updated = dict(row)
+    updated.update(
+        open_count=open_count,
+        long_count=long_count,
+        short_count=short_count,
+        buy_count=buy_count,
+        long_pct=long_pct,
+        short_pct=short_pct,
+        closed_orders=closed_orders,
+        winning_orders=win_count,
+        losing_orders=loss_count,
+        breakeven_orders=breakeven_count,
+        unknown_orders=unknown_orders,
+        win_rate=win_rate,
+        profit_loss_ratio=profit_loss_ratio,
+        ratio_status=ratio_status,
+        realized_pnl_before_fees=gross if currency and missing_pnl == 0 else None,
+        realized_pnl_after_fees=net_pnl,
+        fees_by_currency=fees,
+        missing_fee_count=missing_fee,
+        missing_pnl_count=missing_pnl,
+    )
+    def metric(value, reason, *, partial=False):
+        return dict(
+            value=value,
+            status='partial' if value is not None and partial else 'ready' if value is not None else 'unavailable',
+            reason=reason if value is None or partial else None,
+        )
+    metrics = dict(updated.get('metrics') or {})
+    metrics['open_count'] = metric(open_count, 'no_trades')
+    metrics['realized_pnl_after_fees'] = metric(
+        net_pnl,
+        'missing_pnl' if missing_pnl else 'incomplete_fees' if missing_fee else 'fee_currency_conversion_required',
+    )
+    metrics['win_rate'] = metric(win_rate, 'incomplete_fees' if unknown_orders and known_orders else ratio_status, partial=bool(unknown_orders))
+    metrics['profit_loss_ratio'] = metric(profit_loss_ratio, ratio_status, partial=bool(unknown_orders))
+    metrics['long_short_ratio'] = metric(f'{long_count}:{short_count}' if (long_count + short_count) else None, 'no_direction_samples')
+    updated['metrics'] = metrics
+    return updated
+
+
 def task_performance(config_id: str, *, now=None, cfg=None) -> dict:
     cfg=cfg or config.get_config_by_id(config_id)
     if not cfg:
@@ -328,6 +629,29 @@ def task_performance(config_id: str, *, now=None, cfg=None) -> dict:
                 note='仅当前任务已归属记录；全历史指本地可查询历史。胜率按平仓成交订单的已实现盈亏扣该单手续费计算，保本计入分母；同单分批成交合并，按最后成交时间归期，不分摊开仓费。取消率为该期间受理订单中已成功撤销的比例，失败调用不计数。')
     result['seven_days']=summarize_history(fills,cycles,since_ms=beginning,end_ms=end_ms,currency=currency,scan_complete=complete,orders=orders)
     result['all_history']=summarize_history(fills,cycles,since_ms=0,end_ms=end_ms,currency=currency,scan_complete=complete,orders=orders)
+    if mode != 'SPOT_DCA':
+        overrides = {}
+        try:
+            from backend.database.position_overrides import list_position_overrides
+            overrides = list_position_overrides(config_id)
+        except Exception:
+            overrides = {}
+        if overrides:
+            from backend.app.services.position_history_service import read_position_history
+            pos_data = read_position_history(config_id, cfg=cfg, now=now, include_base=True)
+            base_positions = pos_data['base_positions']
+            final_positions = pos_data['positions']
+            result['seven_days'] = _apply_position_overrides_to_period(
+                result['seven_days'], base_positions, final_positions, overrides,
+                since_ms=beginning, end_ms=end_ms, currency=currency,
+            )
+            result['all_history'] = _apply_position_overrides_to_period(
+                result['all_history'], base_positions, final_positions, overrides,
+                since_ms=0, end_ms=end_ms, currency=currency,
+            )
+    for period in ('seven_days', 'all_history'):
+        result[period].pop('_win_sum', None)
+        result[period].pop('_loss_sum', None)
     result['window_complete']=_is_sync_window_complete(sync, symbols, beginning, end_ms)
     if mode == 'REAL' and not result['window_complete']:
         for period in ('seven_days', 'all_history'):

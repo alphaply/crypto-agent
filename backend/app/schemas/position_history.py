@@ -21,6 +21,7 @@ class PositionEvent(BaseModel):
     reason: str | None = None
     issues: list[str] = Field(default_factory=list)
     is_fill: bool
+    unattributed: bool = False
 
 
 class PositionSummary(BaseModel):
@@ -42,10 +43,47 @@ class PositionSummary(BaseModel):
     fees_by_currency: dict[str, float]
     complete: bool
     issues: list[str]
+    manual_override: bool = False
+    manual_note: str | None = None
+    override_type: Literal['edit', 'manual'] | None = None
+    unattributed_trade_ids: list[str] = Field(default_factory=list)
 
 
 class PositionDetail(PositionSummary):
     events: list[PositionEvent]
+
+
+class PositionOverrideRequest(BaseModel):
+    config_id: str
+    override_type: Literal['edit', 'hidden'] = 'edit'
+    symbol: str | None = None
+    side: Literal['LONG', 'SHORT', 'SPOT'] | None = None
+    status: Literal['open', 'closed', 'unconfirmed'] | None = None
+    opened_at: str | None = None
+    closed_at: str | None = None
+    entered_quantity: float | None = None
+    remaining_quantity: float | None = None
+    realized_pnl_before_fees: float | None = None
+    fees_by_currency: dict[str, float] | None = None
+    realized_net_pnl: float | None = None
+    currency: str | None = None
+    note: str | None = None
+
+
+class ManualPositionCreateRequest(BaseModel):
+    config_id: str
+    symbol: str
+    side: Literal['LONG', 'SHORT', 'SPOT']
+    status: Literal['open', 'closed', 'unconfirmed'] = 'closed'
+    opened_at: str | None = None
+    closed_at: str | None = None
+    entered_quantity: float | None = None
+    remaining_quantity: float | None = 0.0
+    realized_pnl_before_fees: float | None = None
+    fees_by_currency: dict[str, float] = Field(default_factory=dict)
+    realized_net_pnl: float | None = None
+    currency: str | None = None
+    note: str | None = None
 
 
 class PositionPage(BaseModel):

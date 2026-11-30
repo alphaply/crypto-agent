@@ -1,9 +1,26 @@
-import { useState } from 'react';
-import { Alert, Button, Card, Empty, Pagination, Select, Skeleton, Tag } from 'antd';
-import { ReloadOutlined } from '@ant-design/icons';
+import { useEffect, useState } from 'react';
+import {
+  Alert,
+  Button,
+  Card,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Pagination,
+  Popconfirm,
+  Select,
+  Skeleton,
+  Space,
+  Tag,
+  message,
+} from 'antd';
+import { EditOutlined, PlusOutlined, ReloadOutlined, UndoOutlined } from '@ant-design/icons';
 import { usePreferences } from '../app/usePreferences';
 import { useTaskResource } from '../hooks/useTaskResource';
-import { historyNumber, historyDate, pnlClass } from '../lib/historyPresentation';
+import { api } from '../lib/api';
+import { formatCurrencyAmount, historyNumber, historyDate, pnlClass } from '../lib/historyPresentation';
 import './PositionHistory.css';
 
 const issueLabels = {
@@ -38,7 +55,7 @@ export function Fees({ fees, zh }) {
   return Object.entries(fees || {}).length ? (
     Object.entries(fees).map(([currency, amount]) => (
       <span className="history-fee" key={currency}>
-        {historyNumber(amount, 8)} {currency}
+        {formatCurrencyAmount(amount, currency, { fee: true })} {currency}
       </span>
     ))
   ) : (
@@ -58,7 +75,7 @@ const eventLabels = {
   reduce: ['减仓', 'Reduce'],
   close: ['清仓', 'Close'],
   exit: ['退出', 'Exit'],
-  calibration: ['成本校准', 'Cost calibration'],
+  calibration: ['人工校准', 'Manual calibration'],
   unknown: ['待核实变化', 'Unconfirmed change'],
 };
 
@@ -78,7 +95,21 @@ function sideTagColor(side) {
   return 'default';
 }
 
-function PositionTimeline({ configId, positionId, refreshKey, zh }) {
+function toLocalDateTimeInput(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromLocalDateTimeInput(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function PositionTimeline({ configId, positionId, currency, refreshKey, zh }) {
   const { data, loading, error, retry } = useTaskResource(`/history/positions/${encodeURIComponent(positionId)}`, { config_id: configId }, refreshKey);
   return (
     <div className="position-timeline-wrap">
@@ -100,6 +131,12 @@ function PositionTimeline({ configId, positionId, refreshKey, zh }) {
               <div className="timeline-heading">
                 <strong>{eventLabels[event.kind]?.[zh ? 0 : 1] || event.kind}</strong>
                 <time>{historyDate(event.timestamp, zh)}</time>
+                {event.source === 'execution_fills_external' && (
+                  <Tag color="orange">{zh ? '外部/未归属成交' : 'External / unattributed'}</Tag>
+                )}
+                {event.source === 'manual_position' && (
+                  <Tag color="purple">{zh ? '手动补充' : 'Manual entry'}</Tag>
+                )}
                 {!event.is_fill && event.kind !== 'calibration' && <Tag>{zh ? '历史汇总' : 'Historical total'}</Tag>}
               </div>
               <div className="timeline-facts">
@@ -110,7 +147,7 @@ function PositionTimeline({ configId, positionId, refreshKey, zh }) {
                   <span>
                     {zh ? '已实现净盈亏' : 'Realized net PnL'}
                     <b className={pnlClass(event.realized_net_pnl)}>
-                      {event.realized_net_pnl == null ? (zh ? '待核实' : 'Unconfirmed') : historyNumber(event.realized_net_pnl)}
+                      {event.realized_net_pnl == null ? (zh ? '待核实' : 'Unconfirmed') : formatCurrencyAmount(event.realized_net_pnl, currency)}
                     </b>
                   </span>
                 )}
@@ -141,9 +178,182 @@ function PositionTimeline({ configId, positionId, refreshKey, zh }) {
   );
 }
 
-function PositionRow({ item, configId, refreshKey, zh }) {
+function PositionEditorModal({ open, mode, item, symbols, configId, zh, onCancel, onSaved }) {
+  const [form] = Form.useForm();
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const defaultCurrency = item?.currency || 'USDT';
+    const primaryFee = item?.fees_by_currency?.[defaultCurrency];
+    form.setFieldsValue({
+      symbol: item?.symbol || symbols?.[0] || 'BTC/USDT:USDT',
+      side: item?.side || 'SHORT',
+      status: item?.status || 'closed',
+      opened_at_local: toLocalDateTimeInput(item?.opened_at),
+      closed_at_local: toLocalDateTimeInput(item?.closed_at),
+      entered_quantity: item?.entered_quantity ?? null,
+      remaining_quantity: item?.remaining_quantity ?? 0,
+      realized_pnl_before_fees: item?.realized_pnl_before_fees ?? null,
+      fee_amount: primaryFee ?? 0,
+      fee_currency: defaultCurrency,
+      realized_net_pnl: item?.realized_net_pnl ?? null,
+      note: item?.manual_note || '',
+    });
+  }, [open, item, symbols, form]);
+
+  const handleSubmit = async () => {
+    try {
+      const values = await form.validateFields();
+      setSaving(true);
+      const feeCurrency = String(values.fee_currency || item?.currency || 'USDT').trim().toUpperCase();
+      const feesByCurrency = { ...(item?.fees_by_currency || {}) };
+      if (values.fee_amount != null && Number.isFinite(Number(values.fee_amount))) {
+        if (Number(values.fee_amount) === 0) {
+          delete feesByCurrency[feeCurrency];
+        } else {
+          feesByCurrency[feeCurrency] = Number(values.fee_amount);
+        }
+      }
+      const payload = {
+        config_id: configId,
+        symbol: values.symbol,
+        side: values.side,
+        status: values.status,
+        opened_at: fromLocalDateTimeInput(values.opened_at_local),
+        closed_at: fromLocalDateTimeInput(values.closed_at_local),
+        entered_quantity: values.entered_quantity ?? null,
+        remaining_quantity: values.remaining_quantity ?? (values.status === 'closed' ? 0 : null),
+        realized_pnl_before_fees: values.realized_pnl_before_fees ?? null,
+        fees_by_currency: feesByCurrency,
+        realized_net_pnl: values.realized_net_pnl ?? null,
+        currency: feeCurrency,
+        note: values.note?.trim() || null,
+      };
+      if (mode === 'create') {
+        await api.post('/history/positions', payload);
+        message.success(zh ? '已补充持仓记录' : 'Manual position added');
+      } else {
+        await api.put(`/history/positions/${encodeURIComponent(item.position_id)}`, {
+          ...payload,
+          override_type: 'edit',
+        });
+        message.success(zh ? '已保存持仓修改' : 'Position override saved');
+      }
+      onSaved?.();
+    } catch (err) {
+      if (err?.errorFields) return;
+      message.error(err?.message || (zh ? '保存失败' : 'Save failed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onCancel={onCancel}
+      onOk={handleSubmit}
+      confirmLoading={saving}
+      title={mode === 'create' ? (zh ? '手动补充持仓记录' : 'Add manual position') : (zh ? '修改持仓历史' : 'Edit position history')}
+      okText={zh ? '保存' : 'Save'}
+      cancelText={zh ? '取消' : 'Cancel'}
+      destroyOnClose
+    >
+      <Form form={form} layout="vertical" style={{ marginTop: 12 }}>
+        <div className="position-editor-grid">
+          <Form.Item name="symbol" label={zh ? '交易标的' : 'Symbol'} rules={[{ required: true }]}>
+            {symbols?.length ? (
+              <Select options={symbols.map((s) => ({ value: s, label: s }))} />
+            ) : (
+              <Input placeholder="ETH/USDT:USDT" />
+            )}
+          </Form.Item>
+          <Form.Item name="side" label={zh ? '方向' : 'Side'} rules={[{ required: true }]}>
+            <Select
+              options={[
+                { value: 'LONG', label: zh ? '多头' : 'Long' },
+                { value: 'SHORT', label: zh ? '空头' : 'Short' },
+                { value: 'SPOT', label: zh ? '现货' : 'Spot' },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item name="status" label={zh ? '状态' : 'Status'} rules={[{ required: true }]}>
+            <Select
+              options={Object.entries(stateLabels).map(([value, labels]) => ({ value, label: labels[zh ? 0 : 1] }))}
+            />
+          </Form.Item>
+          <Form.Item name="entered_quantity" label={zh ? '累计建仓数量' : 'Entered quantity'}>
+            <InputNumber style={{ width: '100%' }} min={0} step={0.01} />
+          </Form.Item>
+          <Form.Item name="remaining_quantity" label={zh ? '剩余数量' : 'Remaining quantity'}>
+            <InputNumber style={{ width: '100%' }} min={0} step={0.01} />
+          </Form.Item>
+          <Form.Item name="opened_at_local" label={zh ? '开仓时间' : 'Opened at'}>
+            <Input type="datetime-local" />
+          </Form.Item>
+          <Form.Item name="closed_at_local" label={zh ? '平仓时间' : 'Closed at'}>
+            <Input type="datetime-local" />
+          </Form.Item>
+          <Form.Item name="realized_pnl_before_fees" label={zh ? '费前盈亏 (USDT)' : 'Gross PnL'}>
+            <InputNumber style={{ width: '100%' }} step={0.01} />
+          </Form.Item>
+          <Form.Item name="fee_amount" label={zh ? '手续费金额' : 'Fee amount'}>
+            <InputNumber style={{ width: '100%' }} step={0.0001} />
+          </Form.Item>
+          <Form.Item name="fee_currency" label={zh ? '手续费币种' : 'Fee currency'}>
+            <Input placeholder="USDT" />
+          </Form.Item>
+          <Form.Item
+            name="realized_net_pnl"
+            label={zh ? '实际净盈亏（留空自动算）' : 'Net PnL (auto if blank)'}
+          >
+            <InputNumber style={{ width: '100%' }} step={0.01} />
+          </Form.Item>
+        </div>
+        <Form.Item name="note" label={zh ? '修改备注' : 'Note'}>
+          <Input.TextArea rows={2} placeholder={zh ? '例如：补录交易所手动平仓记录' : 'e.g. Manual close reconciliation'} />
+        </Form.Item>
+      </Form>
+    </Modal>
+  );
+}
+
+function PositionRow({ item, configId, refreshKey, zh, onEdit, onChanged }) {
   const [expanded, setExpanded] = useState(false);
+  const [busyAction, setBusyAction] = useState(false);
   const days = item.holding_seconds == null ? null : item.holding_seconds / 86400;
+
+  const handleRestore = async () => {
+    try {
+      setBusyAction(true);
+      await api.delete(`/history/positions/${encodeURIComponent(item.position_id)}`, {
+        params: { config_id: configId },
+      });
+      message.success(item.override_type === 'manual' ? (zh ? '已删除手动持仓' : 'Manual position deleted') : (zh ? '已恢复自动统计' : 'Restored automatic record'));
+      onChanged?.();
+    } catch (err) {
+      message.error(err?.message || (zh ? '操作失败' : 'Action failed'));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleClaimFills = async () => {
+    try {
+      setBusyAction(true);
+      const res = await api.post(`/history/positions/${encodeURIComponent(item.position_id)}/claim-fills`, null, {
+        params: { config_id: configId },
+      });
+      message.success(zh ? `已归属 ${res.data?.claimed_count || 0} 笔成交到当前任务` : `Claimed ${res.data?.claimed_count || 0} fills`);
+      onChanged?.();
+    } catch (err) {
+      message.error(err?.message || (zh ? '归属成交失败' : 'Failed to claim fills'));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   return (
     <article className={`position-history-row ${sideClass(item.side)}`}>
       <div className="position-history-heading">
@@ -155,11 +365,14 @@ function PositionRow({ item, configId, refreshKey, zh }) {
           <Tag color={item.status === 'open' ? 'blue' : item.status === 'closed' ? 'default' : 'gold'}>
             {stateLabels[item.status]?.[zh ? 0 : 1]}
           </Tag>
+          {item.manual_override && (
+            <Tag color="purple">{zh ? '人工校准' : 'Manual'}</Tag>
+          )}
         </div>
         <div className="position-net">
           <small>{zh ? '实际净盈亏' : 'Net PnL'}{item.status === 'open' && (zh ? ' · 未结束' : ' · ongoing')}</small>
           <strong className={pnlClass(item.realized_net_pnl)}>
-            {item.realized_net_pnl == null ? (zh ? '待核实' : 'Unconfirmed') : historyNumber(item.realized_net_pnl)} <em>{item.currency}</em>
+            {item.realized_net_pnl == null ? (zh ? '待核实' : 'Unconfirmed') : formatCurrencyAmount(item.realized_net_pnl, item.currency)} <em>{item.currency}</em>
           </strong>
         </div>
       </div>
@@ -168,32 +381,76 @@ function PositionRow({ item, configId, refreshKey, zh }) {
         <div><dt>{zh ? '结束时间' : 'Closed'}</dt><dd>{historyDate(item.closed_at, zh)}</dd></div>
         <div><dt>{zh ? '持仓时长' : 'Duration'}</dt><dd>{days == null ? '—' : days >= 1 ? `${historyNumber(days, 1)} ${zh ? '天' : 'days'}` : `${historyNumber(item.holding_seconds / 3600, 1)} ${zh ? '小时' : 'hours'}`}</dd></div>
         <div><dt>{zh ? '累计建仓 / 剩余' : 'Entered / remaining'}</dt><dd>{historyNumber(item.entered_quantity, 8)} / {historyNumber(item.remaining_quantity, 8)}</dd></div>
-        <div><dt>{zh ? '费前盈亏' : 'Gross PnL'}</dt><dd>{historyNumber(item.realized_pnl_before_fees)} {item.currency}</dd></div>
+        <div><dt>{zh ? '费前盈亏' : 'Gross PnL'}</dt><dd>{formatCurrencyAmount(item.realized_pnl_before_fees, item.currency)} {item.currency}</dd></div>
         <div><dt>{zh ? '已记录手续费' : 'Recorded fees'}</dt><dd><Fees fees={item.fees_by_currency} zh={zh} /></dd></div>
       </dl>
+      {item.manual_note && (
+        <p className="position-manual-note">{zh ? '人工备注：' : 'Note: '}{item.manual_note}</p>
+      )}
       <div className="position-history-footer">
         <HistoryIssues issues={item.issues} zh={zh} />
-        <Button type="link" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
-          {expanded ? (zh ? '收起持仓过程' : 'Hide timeline') : (zh ? '查看持仓过程' : 'View timeline')}
-        </Button>
+        <Space size={8} wrap className="position-row-actions">
+          {(item.unattributed_trade_ids || []).length > 0 && (
+            <Popconfirm
+              title={zh ? `确认将 ${item.unattributed_trade_ids.length} 笔未归属成交归入当前任务？` : `Claim ${item.unattributed_trade_ids.length} unattributed fills for this task?`}
+              onConfirm={handleClaimFills}
+            >
+              <Button size="small" loading={busyAction}>
+                {zh ? `归属未确认成交 (${item.unattributed_trade_ids.length})` : `Claim fills (${item.unattributed_trade_ids.length})`}
+              </Button>
+            </Popconfirm>
+          )}
+          <Button size="small" type="text" icon={<EditOutlined />} onClick={() => onEdit(item)}>
+            {zh ? '编辑' : 'Edit'}
+          </Button>
+          {item.manual_override && (
+            <Popconfirm
+              title={item.override_type === 'manual' ? (zh ? '确认删除这条手动持仓？' : 'Delete this manual position?') : (zh ? '恢复为系统自动统计？' : 'Restore automatic calculation?')}
+              onConfirm={handleRestore}
+            >
+              <Button size="small" type="text" icon={<UndoOutlined />} loading={busyAction}>
+                {item.override_type === 'manual' ? (zh ? '删除' : 'Delete') : (zh ? '恢复自动' : 'Restore auto')}
+              </Button>
+            </Popconfirm>
+          )}
+          <Button type="link" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
+            {expanded ? (zh ? '收起持仓过程' : 'Hide timeline') : (zh ? '查看持仓过程' : 'View timeline')}
+          </Button>
+        </Space>
       </div>
-      {expanded && <PositionTimeline configId={configId} positionId={item.position_id} refreshKey={refreshKey} zh={zh} />}
+      {expanded && <PositionTimeline configId={configId} positionId={item.position_id} currency={item.currency} refreshKey={refreshKey} zh={zh} />}
     </article>
   );
 }
 
-export default function PositionHistory({ configId, refreshKey }) {
+export default function PositionHistory({ configId, refreshKey, onMutate }) {
   const { locale } = usePreferences();
   const zh = locale === 'zh';
   const [filters, setFilters] = useState({ page: 1 });
+  const [editorState, setEditorState] = useState({ open: false, mode: 'edit', item: null });
   const { data, loading, error, retry } = useTaskResource('/history/positions', { config_id: configId, per_page: 20, ...filters }, refreshKey);
   const change = (values) => setFilters((previous) => ({ ...previous, ...values, page: 1 }));
+  const handleChanged = () => {
+    retry();
+    onMutate?.();
+  };
 
   return (
     <Card
       className="panel-card position-history"
       title={zh ? '持仓历史' : 'Position history'}
-      extra={<Button type="text" icon={<ReloadOutlined />} loading={loading} onClick={retry} aria-label={zh ? '刷新持仓历史' : 'Refresh position history'} />}
+      extra={
+        <Space size={4}>
+          <Button
+            size="small"
+            icon={<PlusOutlined />}
+            onClick={() => setEditorState({ open: true, mode: 'create', item: null })}
+          >
+            {zh ? '手动补充持仓' : 'Add position'}
+          </Button>
+          <Button type="text" icon={<ReloadOutlined />} loading={loading} onClick={retry} aria-label={zh ? '刷新持仓历史' : 'Refresh position history'} />
+        </Space>
+      }
     >
       <div className="position-history-toolbar">
         <p>{zh ? '从建仓到清仓，每次变化都有记录。' : 'Every recorded change, from entry to exit.'}</p>
@@ -226,7 +483,15 @@ export default function PositionHistory({ configId, refreshKey }) {
         data.items.length ? (
           <div className="position-history-list">
             {data.items.map((item) => (
-              <PositionRow key={item.position_id} item={item} configId={configId} refreshKey={`${refreshKey}:${data.as_of}`} zh={zh} />
+              <PositionRow
+                key={item.position_id}
+                item={item}
+                configId={configId}
+                refreshKey={`${refreshKey}:${data.as_of}`}
+                zh={zh}
+                onEdit={(target) => setEditorState({ open: true, mode: 'edit', item: target })}
+                onChanged={handleChanged}
+              />
             ))}
           </div>
         ) : (
@@ -247,6 +512,19 @@ export default function PositionHistory({ configId, refreshKey }) {
         {zh ? '仅当前任务本地已归属记录。净盈亏包含交易手续费，不含资金费；现货买入费随卖出份额结算。' : 'Locally recorded task history. Net PnL includes trading fees, excludes funding; spot entry fees are allocated when sold.'}
         {data?.as_of && <> · {zh ? '更新于 ' : 'Updated '}{historyDate(data.as_of, zh)}</>}
       </p>
+      <PositionEditorModal
+        open={editorState.open}
+        mode={editorState.mode}
+        item={editorState.item}
+        symbols={data?.symbols || []}
+        configId={configId}
+        zh={zh}
+        onCancel={() => setEditorState({ open: false, mode: 'edit', item: null })}
+        onSaved={() => {
+          setEditorState({ open: false, mode: 'edit', item: null });
+          handleChanged();
+        }}
+      />
     </Card>
   );
 }
