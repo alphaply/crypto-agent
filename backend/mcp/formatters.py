@@ -376,6 +376,11 @@ def _format_trading_context(result: dict) -> str:
             f"日利率 {_fmt_num(cfg.get('daily_interest_rate'))} (每日北京时间00:00计息)",
             '支持动作: ' + ', '.join(str(a) for a in (result.get('allowed_actions') or [])),
         ]
+        rules = result.get('account_rules') if isinstance(result.get('account_rules'), dict) else {}
+        if rules.get('fee_rules'):
+            lines.append('手续费规则: ' + str(rules['fee_rules']))
+        if rules.get('sizing_rules'):
+            lines.append('下单口径: ' + str(rules['sizing_rules']))
         acct_caps = result.get('account_capabilities')
         if isinstance(acct_caps, dict):
             lines.append(
@@ -500,6 +505,12 @@ def _format_trade_records(result: dict) -> str:
             parts.append(f"数量 {_fmt_num(qty)}")
         if px is not None:
             parts.append(f"价格 {_fmt_num(px)}")
+        notional = fill.get('notional') if fill.get('notional') is not None else payload.get('notional', row.get('notional'))
+        fee_val = fill.get('fee') if fill.get('fee') is not None else payload.get('fee', row.get('fee'))
+        if notional is not None:
+            parts.append(f"名义额 {_fmt_num(notional)}")
+        if fee_val is not None:
+            parts.append(f"手续费 {_fmt_num(fee_val)}")
         if rpnl is not None:
             parts.append(f"实现盈亏 {_fmt_num(rpnl, signed=True)}")
         if payload.get('cash_after') is not None:

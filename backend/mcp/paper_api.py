@@ -1,5 +1,6 @@
 """QQBot polling endpoints using paper bearer keys rather than administrator JWTs."""
 from functools import partial
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -28,17 +29,33 @@ async def paper_caller(response: Response, credentials: HTTPAuthorizationCredent
 
 @router.get('/events')
 async def scan_events(after_id: int = 0, limit: int = 100, user_id: str | None = None, caller: dict = Depends(paper_caller)):
+    started = time.monotonic()
     try:
-        return await run('read', partial(paper_competition.scan, caller, after_id, limit, user_id), label='paper_events_http')
+        res = await run('read', partial(paper_competition.scan, caller, after_id, limit, user_id), label='paper_events_http')
+        from .paper_analytics import record_call
+        record_call(caller.get('paper_namespace'), caller.get('id'), 'paper_events_http', 'ok',
+                    user_id=user_id, duration_ms=(time.monotonic() - started) * 1000)
+        return res
     except (ValueError, PermissionError) as exc:
+        from .paper_analytics import record_call
+        record_call(caller.get('paper_namespace'), caller.get('id'), 'paper_events_http', 'error',
+                    user_id=user_id, duration_ms=(time.monotonic() - started) * 1000, error=str(exc))
         raise HTTPException(400, str(exc)) from exc
 
 
 @router.get('/leaderboard')
 async def leaderboard(limit: int = 20, metric: str = 'return_pct', caller: dict = Depends(paper_caller)):
+    started = time.monotonic()
     try:
-        return await run('read', partial(paper_competition.leaderboard, caller, limit, metric), label='paper_leaderboard_http')
+        res = await run('read', partial(paper_competition.leaderboard, caller, limit, metric), label='paper_leaderboard_http')
+        from .paper_analytics import record_call
+        record_call(caller.get('paper_namespace'), caller.get('id'), 'paper_leaderboard_http', 'ok',
+                    duration_ms=(time.monotonic() - started) * 1000)
+        return res
     except (ValueError, PermissionError) as exc:
+        from .paper_analytics import record_call
+        record_call(caller.get('paper_namespace'), caller.get('id'), 'paper_leaderboard_http', 'error',
+                    duration_ms=(time.monotonic() - started) * 1000, error=str(exc))
         raise HTTPException(400, str(exc)) from exc
 
 

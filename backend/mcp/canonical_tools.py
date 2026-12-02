@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from functools import partial
 from typing import Annotated, Literal
 
@@ -29,7 +30,7 @@ _RECORD_FIELDS = {
     'amount_units', 'contract_size', 'base_amount', 'base_filled_amount', 'base_remaining_amount',
     'filled_amount', 'remaining_amount', 'resolved_amount', 'requested_amount', 'cost',
     'price', 'entry_price', 'trigger_price', 'triggerPrice', 'stopPrice', 'average', 'average_price',
-    'fee', 'fees', 'realized_pnl', 'pnl', 'margin', 'leverage', 'margin_amount',
+    'fee', 'fees', 'fee_rate', 'notional', 'margin_used', 'realized_pnl', 'pnl', 'margin', 'leverage', 'margin_amount',
     'close_all', 'reduceOnly', 'hedged', 'oco_group', 'cycle_id', 'contract_version',
     'reserved_cash', 'reserved_spot', 'reservation_change', 'cash_after', 'debt_after',
     'currency', 'available_cash', 'interest_reserve', 'resource_id', 'position_id',
@@ -192,6 +193,15 @@ def context(caller, user_id=None):
         return {'execution_mode': 'paper', 'namespace': namespace, 'settings': config,
                 'account_rules': {'transfer_currency': 'USDT', 'bankrupt_can_receive': True,
                                   'bankrupt_can_send': False, 'interest_settlement': '00:00 Asia/Shanghai; simple on unpaid principal',
+                                  'fee_rules': (
+                                      f"Single-side trading fee = fill notional * {config['fee_rate']} ({config['fee_rate'] * 100:.4g}%) on both entry and exit. "
+                                      "For leveraged perpetuals, notional = margin * leverage, so fee scales with leverage."
+                                  ),
+                                  'sizing_rules': (
+                                      "Specify exactly one of amount (base quantity, entry fee charged extra), "
+                                      "quote_amount (USDT notional: spot buy includes fee in quote_amount; swap entry charges fee extra), "
+                                      "or margin_amount (swap total USDT budget INCLUDING entry fee: effective_margin = margin_amount / (1 + leverage * fee_rate))."
+                                  ),
                                   'interest_reserve': 'When placing or increasing entry orders, remind the user to leave unreserved USDT for the next midnight interest payment. Use balances.interest_reserve or the execution receipt estimate; do not change their requested size or enforce a reserve.',
                                   'position_adjustment': 'Use adjust_paper_position with the current positions.resource_id. Quantity and entry price stay fixed. Leverage changes recompute entry notional / leverage, returning or adding base margin while preserving manually added margin. Add/reduce margin uses free cash; reduction cannot fall below base margin or immediately liquidate. Conflicting pending entry orders must be handled first. Account default leverage is separate and applies only to later entries.',
                                   'reset': 'Only a bankrupt human explicitly requesting 下海; never automatic or for the bot'},
@@ -386,12 +396,39 @@ def configure(caller, user_id, operation_id, action, name=None, leverage=None, l
 
 
 def register(server):
-    async def invoke(fn, *args, write=False, **kwargs):
-        return await run('execute' if write else 'read', partial(fn, service.principal(), *args, **kwargs), label=fn.__name__)
+    async def invoke(fn, *args, write=False, tool_name=None, target_user_id=None, **kwargs):
+        caller = service.principal()
+        started = time.monotonic()
+        is_paper_caller = caller.get('key_type') == 'paper'
+        ns = caller.get('paper_namespace') if is_paper_caller else None
+        resolved_uid = target_user_id
+        if resolved_uid is None and args and fn.__name__ in {'account_state', 'records', 'configure', 'transfer', 'manage', 'context'}:
+            # context(caller, user_id), account_state(caller, profile_id, user_id), records(caller, record_type, profile_id, user_id)
+            if fn.__name__ in {'context', 'configure', 'transfer', 'manage'}:
+                resolved_uid = args[0] if len(args) >= 1 and isinstance(args[0], str) else None
+            elif fn.__name__ == 'account_state':
+                resolved_uid = args[1] if len(args) >= 2 and isinstance(args[1], str) else None
+            elif fn.__name__ == 'records':
+                resolved_uid = args[2] if len(args) >= 3 and isinstance(args[2], str) else None
+        try:
+            result = await run('execute' if write else 'read', partial(fn, caller, *args, **kwargs), label=fn.__name__)
+        except Exception as exc:
+            if is_paper_caller:
+                from .paper_analytics import record_call
+                record_call(ns, caller.get('id'), tool_name or fn.__name__, 'error',
+                            user_id=resolved_uid, duration_ms=(time.monotonic() - started) * 1000, error=str(exc))
+            raise
+        if is_paper_caller:
+            from .paper_analytics import record_call
+            status_val = 'error' if isinstance(result, dict) and result.get('status') in {'failed', 'rejected'} else 'ok'
+            record_call(ns, caller.get('id'), tool_name or fn.__name__, status_val,
+                        user_id=resolved_uid, duration_ms=(time.monotonic() - started) * 1000,
+                        error=result.get('error') if isinstance(result, dict) and status_val == 'error' else None)
+        return result
 
     async def get_trading_context(user_id: str | None = None) -> dict:
         """Read authorized profiles/capabilities or paper rules and your bot identity. Does not claim or create accounts."""
-        return await invoke(context, user_id)
+        return await invoke(context, user_id, tool_name='get_trading_context', target_user_id=user_id)
 
     async def search_symbols(profile_id: str | None = None, keyword: str = '', quote: str = '',
                              market_type: Literal['spot', 'swap'] | None = None,
@@ -408,7 +445,7 @@ def register(server):
             if market_type is not None or exchange is not None:
                 raise ValueError('Live venue and market_type come from profile')
             return service.query(caller, 'symbols', profile_id=profile_id, keyword=keyword, quote=quote, limit=limit, offset=offset)
-        return await invoke(search)
+        return await invoke(search, tool_name='search_symbols')
 
     async def get_market(symbol: str, profile_id: str | None = None, timeframe: str = '1h', limit: int = 120,
                          market_type: Literal['spot', 'swap'] | None = None,
@@ -424,13 +461,14 @@ def register(server):
             if market_type is not None or exchange is not None:
                 raise ValueError('Live market source comes from profile')
             return service.query(caller, 'market', profile_id=profile_id, symbol=symbol, timeframe=timeframe, limit=limit, include=include)
-        return await invoke(query)
+        return await invoke(query, tool_name='get_market')
 
     async def get_account_state(profile_id: str | None = None, user_id: str | None = None, symbol: str | None = None,
                                 include: list[Literal['balances', 'positions', 'inventory', 'orders', 'performance']] | None = None,
                                 period: Literal['current_cycle', '7d', '30d', 'all'] | None = None) -> dict:
         """Read only needed account facets (balances, positions, inventory, orders, performance) to keep responses compact and fast."""
-        return await invoke(account_state, profile_id, user_id, symbol, include, period)
+        return await invoke(account_state, profile_id, user_id, symbol, include, period,
+                            tool_name='get_account_state', target_user_id=user_id)
 
     async def get_trade_records(record_type: Literal['orders', 'order', 'fills', 'history'], profile_id: str | None = None,
                                 user_id: str | None = None, symbol: str | None = None, order_id: str | None = None,
@@ -438,7 +476,8 @@ def register(server):
                                 limit: Annotated[StrictInt, Field(ge=1, le=200)] = 50,
                                 offset: Annotated[StrictInt, Field(ge=0, le=10000)] = 0, detail: StrictBool = False) -> dict:
         """Inspect compact orders, one exact order, fills or history; detail=true retains full records. order_id differs from operation_id."""
-        return await invoke(records, record_type, profile_id, user_id, symbol, order_id, state, limit, offset, detail)
+        return await invoke(records, record_type, profile_id, user_id, symbol, order_id, state, limit, offset, detail,
+                            tool_name='get_trade_records', target_user_id=user_id)
 
     async def execute_trade_actions(operation_id: OperationId, contract_version: Literal[2, 3], actions: list[dict],
                                     profile_id: str | None = None, user_id: str | None = None, symbol: str | None = None,
@@ -463,7 +502,8 @@ def register(server):
             parsed_actions = TypeAdapter(list[TradeAction]).validate_python(actions)
             request['actions'] = [item.model_dump(exclude_none=True) for item in parsed_actions]
             return await invoke(service.execute, profile_id, symbol, 'execute_trade_actions', request, operation_id, write=True)
-        raw = await invoke(paper_batch.execute, user_id, request, operation_id, write=True) if is_paper else await invoke(execute_live, profile_id, symbol, request, operation_id, write=True)
+        raw = await invoke(paper_batch.execute, user_id, request, operation_id, write=True,
+                           tool_name='execute_trade_actions', target_user_id=user_id) if is_paper else await invoke(execute_live, profile_id, symbol, request, operation_id, write=True)
         from backend.agent.unified_trading import compact_trade_receipt
         return {**compact_trade_receipt(raw), **({'persistence_pending': True} if raw.get('persistence_pending') else {})}
 
@@ -473,12 +513,14 @@ def register(server):
                                       leaderboard_visible: StrictBool | None = None,
                                       notifications_enabled: StrictBool | None = None) -> dict:
         """Create without resetting, update preferences, or reset a bankrupt user ONLY after their own explicit 下海 request. Bot accounts cannot reset."""
-        return await invoke(configure, user_id, operation_id, action, name, leverage, leaderboard_visible, notifications_enabled, write=True)
+        return await invoke(configure, user_id, operation_id, action, name, leverage, leaderboard_visible, notifications_enabled,
+                            write=True, tool_name='configure_paper_account', target_user_id=user_id)
 
     async def paper_transfer(user_id: str, recipient_user_id: str, amount: Annotated[StrictFloat, Field(gt=0, allow_inf_nan=False)], operation_id: OperationId) -> dict:
         """Transfer positive USDT from the authorized sender to a stable recipient ID in this namespace. Borrowed free funds may be sent. Bankrupt accounts may receive but cannot send. Bot aid uses only bot_user_id funds."""
         from .paper_lifecycle import transfer
-        return await invoke(transfer, user_id, recipient_user_id, amount, operation_id, write=True)
+        return await invoke(transfer, user_id, recipient_user_id, amount, operation_id,
+                            write=True, tool_name='paper_transfer', target_user_id=user_id)
 
     async def adjust_paper_position(user_id: str, position_id: Annotated[str, Field(min_length=1, max_length=160)],
                                     operation_id: OperationId, action: Literal['set_leverage', 'add_margin', 'reduce_margin'],
@@ -487,7 +529,8 @@ def register(server):
         """Adjust an existing isolated Paper position using its exact resource_id from get_account_state. set_leverage accepts leverage only; add_margin/reduce_margin accept USDT amount only. Preserve quantity and entry price. Recompute base margin on leverage change, preserving added margin. Reject insufficient free cash, unsafe reduction, or conflicting entry orders. Reuse operation_id for the same intent retry."""
         from .paper_positions import manage
         return await invoke(manage, user_id, position_id, operation_id, action=action,
-                            leverage=leverage, amount=amount, write=True)
+                            leverage=leverage, amount=amount, write=True,
+                            tool_name='adjust_paper_position', target_user_id=user_id)
 
     execute_trade_actions.__doc__ = TRADE_ARGUMENT_GUIDANCE
 

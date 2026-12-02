@@ -31,6 +31,12 @@ class KeyRequest(BaseModel):
     paper_namespace: str = 'qqbot'
 
 
+class ClearPaperAccountsRequest(BaseModel):
+    confirm: str = Field(min_length=1, max_length=32)
+    namespace: str | None = None
+    clear_call_logs: bool = False
+
+
 @router.get('')
 def overview(response: Response):
     from .server import active_public_url, tool_catalog
@@ -198,6 +204,16 @@ def paper_statistics(namespace: str | None = None, user_id: str | None = None,
         raise HTTPException(400, str(exc)) from exc
 
 
+@router.get('/paper/analytics')
+def paper_analytics(namespace: str | None = None, user_id: str | None = None,
+                    period: Literal['current_cycle', '7d', '30d', 'all'] = 'current_cycle'):
+    from .paper_analytics import analytics
+    try:
+        return {'success': True, **analytics(namespace, user_id, period)}
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.get('/paper/receipts/{namespace}/{user_id}/{operation_id}')
 def paper_receipt_audit(namespace: str, user_id: str, operation_id: str, offset: int = 0, length: int = 16384, version: str | None = None, view: str = 'original', encoding: str = 'base64-utf8'):
     """JWT administrator audit; binary chunks preserve immutable original bytes."""
@@ -243,6 +259,23 @@ def create_paper_account_admin(namespace: str, user_id: str):
 def update_paper_account(namespace: str, user_id: str, payload: paper.AccountUpdate):
     try:
         return {'success': True, 'account': paper.admin_update(namespace, user_id, payload)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post('/paper/accounts/clear')
+def clear_paper_accounts(payload: ClearPaperAccountsRequest):
+    from .paper_lifecycle import clear_accounts
+    if payload.confirm.strip().upper() != 'CLEAR':
+        raise HTTPException(400, 'Please enter CLEAR to confirm clearing paper accounts')
+    try:
+        target_ns = payload.namespace.strip() if isinstance(payload.namespace, str) and payload.namespace.strip() else None
+        result = clear_accounts(
+            namespace=target_ns,
+            clear_call_logs=payload.clear_call_logs,
+            rebuild_bots=True,
+        )
+        return {'success': True, **result}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 

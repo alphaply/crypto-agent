@@ -257,7 +257,11 @@ def unified_schema_for_config(config: dict | None, *, engine: str = 'live', allo
                 properties['action']['description'] += ' Relay any interest_reserve reminder in the paper receipt.'
                 properties['leverage']['anyOf'] = [
                     {'type': 'integer', 'minimum': 1, 'maximum': min(125, int((config or {}).get('max_leverage') or 125))}, {'type': 'null'}]
-                properties['amount']['description'] += ' Choose exactly one of amount, quote_amount or margin_amount.'
+                properties['amount']['description'] += ' Choose exactly one of amount (fee extra), quote_amount (spot includes fee; swap fee extra), or margin_amount (swap total budget including entry fee).'
+                if 'quote_amount' in properties:
+                    properties['quote_amount']['description'] = 'Entry value in quote currency: spot buy includes fee in quote_amount; swap notional charges fee extra.'
+                if 'margin_amount' in properties:
+                    properties['margin_amount']['description'] = 'Swap total USDT budget INCLUDING entry fee: effective_margin = margin_amount / (1 + leverage * fee_rate), notional = effective_margin * leverage.'
             elif action_name == 'close':
                 properties['order_type']['enum'] = caps['close_order_types']
                 for key in ('stop_loss', 'take_profit'):

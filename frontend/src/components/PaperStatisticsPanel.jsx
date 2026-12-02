@@ -65,8 +65,11 @@ export default function PaperStatisticsPanel({ namespace, userId, revision, zh }
     ['net_equity', label('当前净资产', 'Current net equity'), label('扣除负债后的权益', 'Equity after debt')],
     ['available_cash', label('当前可用资金', 'Available cash'), label('已扣除挂单占用', 'After order reservations')],
     ['debt', label('当前借款负债', 'Outstanding debt'), label('借款不计入收益', 'Borrowing is not profit')],
-    ['performance_pnl', label('本轮总盈亏（当前）', 'Current cycle total PnL'), label('包含浮动盈亏，排除资金调整', 'Includes open PnL, excludes capital adjustments')],
+    ['performance_pnl', label('本轮总盈亏（当前）', 'Current cycle total PnL'), current?.competition_capital != null ? label(`有效本金 ${format(current.competition_capital)} USDT（含浮盈）`, `Capital ${format(current.competition_capital)} USDT (incl. open PnL)`) : label('包含浮动盈亏，排除资金调整', 'Includes open PnL, excludes capital adjustments')],
   ];
+  const returnPctLabel = current?.return_pct == null
+    ? null
+    : `${current.return_pct > 0 ? '+' : ''}${Number(current.return_pct).toLocaleString(zh ? 'zh-CN' : 'en-US', { maximumFractionDigits: 2 })}%`;
   const summary = !data ? '' : zh ? data.summary : data.status === 'processing'
     ? 'Historical statistics are being rebuilt; complete totals are not ready.'
     : perf?.closed_count == null ? 'Some history is incomplete; unavailable metrics are shown separately.'
@@ -80,7 +83,12 @@ export default function PaperStatisticsPanel({ namespace, userId, revision, zh }
     {error && <Alert type="error" showIcon title={error} />}
     <div className="paper-metrics">
       {metrics.map(([key, title, note]) => <div key={key} className={'paper-metric' + (key === 'net_equity' ? ' paper-metric-primary' : '')}>
-        <div className="paper-metric-title">{title}<span>USDT</span></div>
+        <div className="paper-metric-title">
+          {title}
+          {key === 'performance_pnl' && returnPctLabel
+            ? <Tag className={'paper-return-badge' + (current.return_pct > 0 ? ' paper-positive' : current.return_pct < 0 ? ' paper-negative' : '')} color={current.return_pct >= 0 ? 'green' : 'red'}>{returnPctLabel}</Tag>
+            : <span>USDT</span>}
+        </div>
         <div className={'paper-metric-value' + (key === 'performance_pnl' && current?.[key] != null ? current[key] > 0 ? ' paper-positive' : current[key] < 0 ? ' paper-negative' : '' : '')}>{format(current?.[key])}</div>
         <div className="paper-metric-note">{data && current?.[key] == null ? label('资料不足，暂无法计算', 'Insufficient evidence') : note}</div>
       </div>)}

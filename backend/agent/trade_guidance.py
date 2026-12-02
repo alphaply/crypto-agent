@@ -56,6 +56,12 @@ def describe_trade_tool(schema: dict, *, paper: bool = False) -> str:
             lines.append('开仓与加仓都填 action="open"，方向单独填 side。' + direction +
                          '标的币数量填 amount。actions 中的一项开仓示例（量价按本次意图填写）：' +
                          json.dumps(entry, ensure_ascii=False, separators=(',', ':')))
+    if paper:
+        lines.append(
+            '手续费与下单口径：单边手续费 = 成交名义价值(notional) × fee_rate（开仓/平仓分别收取，合约按杠杆放大后名义价值计费）。'
+            '合约用 margin_amount 时费用已包含在内（有效保证金 = margin_amount / (1 + 杠杆 × fee_rate)）；'
+            '现货用 quote_amount 时费用已包含在内；用 amount 或合约 quote_amount 时手续费从可用现金另行扣除。'
+        )
     lines.append(TRADE_ARGUMENT_GUIDANCE if paper else LIVE_TRADE_GUIDANCE)
     return '\n'.join(lines)
 

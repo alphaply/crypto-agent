@@ -335,12 +335,16 @@ def snapshot(account: dict, *, project=True, conn=None) -> dict:
         spot.append({'symbol': holding.get('symbol', symbol), **holding, 'market_value': money(value)})
     equity = signed_cash(account['cash']) + used + pnl + spot_value
     observed = [p.get('marked_at') for p in [*positions, *spot]]
+    perf_pnl = money(equity - number(account['debt']) - Money(str(account['competition_capital']))) if account.get('competition_capital') is not None else None
+    capital_num = Money(str(account['competition_capital'])) if account.get('competition_capital') is not None else None
+    ret_pct = money(Decimal(str(perf_pnl)) / capital_num * 100) if perf_pnl is not None and capital_num is not None and capital_num > 0 else None
     result = {**{k: v for k, v in account.items() if not k.startswith('_')}, 'spot': spot, 'positions': positions, 'currency': 'USDT', 'paper': True, 'loan_limit': settings(conn)['loan_limit'],
             'used_margin': money(used), 'unrealized_pnl': money(pnl), 'equity': money(equity),
             'net_equity': money(equity - number(account['debt'])),
             'available_cash': money(max(signed_cash(account['cash']) - number(account.get('reserved_cash', 0)), ZERO)),
             'execution_mode': 'paper', 'market_data_mode': 'live_public',
-            'performance_pnl': money(equity - number(account['debt']) - Money(str(account['competition_capital']))) if account.get('competition_capital') is not None else None,
+            'performance_pnl': perf_pnl,
+            'return_pct': ret_pct,
             'valuation_status': 'last_observed' if all(observed) else 'entry_prices',
             'oldest_mark_at': min(observed) if observed and all(observed) else None}
     from .paper_lifecycle import interest_reserve
@@ -382,7 +386,7 @@ def snapshot(account: dict, *, project=True, conn=None) -> dict:
     result['completeness'] = {'ledger': 'complete', 'valuation': 'incomplete' if reasons else 'complete',
                               'reason_codes': sorted(reasons)}
     if reasons:
-        result.update(equity=None, net_equity=None, unrealized_pnl=None, performance_pnl=None, valuation_status='incomplete')
+        result.update(equity=None, net_equity=None, unrealized_pnl=None, performance_pnl=None, return_pct=None, valuation_status='incomplete')
     return result
 
 
@@ -639,7 +643,9 @@ def _fill(account, conn, quote, cfg, market_type, canonical, action, amount, lev
     from .paper_orders import cleanup_orders
     cleanup_orders(conn, account)
     return {'fill': {'market_type': market_type, 'symbol': canonical, 'action': action, 'amount': float(amount),
-                     'price': money(price), 'fee': money(fee), 'realized_pnl': money(realized),
+                     'price': money(price), 'notional': money(notional), 'fee_rate': float(cfg['fee_rate']),
+                     'fee': money(fee), 'realized_pnl': money(realized),
+                     **({'margin_used': money(margin)} if market_type == 'swap' else {}),
                      'observed_at': quote['observed_at'], 'exchange': quote['exchange'], 'origin_version': 1,
                      'cycle_id': resource_identity.get('cycle_id'), 'resource_id': resource_identity.get('resource_id')}}
 

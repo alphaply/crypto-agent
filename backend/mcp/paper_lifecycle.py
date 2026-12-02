@@ -375,6 +375,94 @@ def reset(caller, user_id, operation_id):
     return paper._write(caller, user_id, operation_id, {'action': 'reset'}, change)
 
 
+def clear_accounts(*, namespace: str | None = None, clear_call_logs: bool = False, rebuild_bots: bool = True) -> dict:
+    """Atomically clear paper accounts, orders, ledgers, and projections while retaining rules and API keys."""
+    from backend.utils.deployment_mode import ensure_execution_enabled
+    from . import paper, paper_competition
+    ensure_execution_enabled()
+    target_ns = paper.identity(namespace, 'namespace') if namespace else None
+    tables = (
+        'paper_accounts', 'paper_orders', 'paper_events', 'paper_operations',
+        'paper_batches', 'paper_batch_children', 'paper_batch_status',
+        'paper_receipt_revisions', 'paper_receipt_watch', 'paper_raw_versions',
+        'paper_source_revisions', 'paper_resource_origins', 'paper_origin_scans',
+        'paper_performance_events', 'paper_ranking_projection',
+        'paper_interest_settlements', 'paper_transfers',
+        'paper_statistics_accounts', 'paper_statistics_events', 'paper_statistics_cycles',
+    )
+    existing_accounts = []
+    with store.connection() as conn:
+        lock_scope(conn, 'paper-finance-scan')
+        lock_scope(conn, 'paper-statistics-maintenance')
+        where_ns = 'WHERE namespace=%s' if target_ns else ''
+        params_ns = (target_ns,) if target_ns else ()
+        raw_rows = conn.execute(
+            f'SELECT namespace, user_id, payload FROM paper_accounts {where_ns} ORDER BY namespace, user_id',
+            params_ns,
+        ).fetchall()
+        existing_accounts = [
+            {
+                'namespace': row['namespace'],
+                'user_id': row['user_id'],
+                'account_type': (json.loads(row['payload']).get('account_type') if row['payload'] else None)
+                or ('bot' if str(row['user_id']).startswith('bot:') else 'user'),
+            }
+            for row in raw_rows
+        ]
+        for ns in sorted({row['namespace'] for row in existing_accounts} | ({target_ns} if target_ns else set())):
+            lock_scope(conn, 'paper-ranking', ns)
+        for row in existing_accounts:
+            lock_scope(conn, 'paper-account', row['namespace'], row['user_id'])
+        existing_tables = {
+            row[0]
+            for row in conn.execute("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=current_schema()")
+        }
+        for table in tables:
+            if table in existing_tables:
+                conn.execute(f'DELETE FROM {table} {where_ns}', params_ns)
+        if 'paper_scan_progress' in existing_tables:
+            if target_ns is None:
+                conn.execute('DELETE FROM paper_scan_progress')
+            else:
+                conn.execute('DELETE FROM paper_scan_progress WHERE worker LIKE %s', (f'ranking:{target_ns}:%',))
+                conn.execute(
+                    "UPDATE paper_scan_progress SET cursor=0, payload='{}' "
+                    "WHERE worker IN ('maintenance','finances','statistics:accounts','bootstrap')"
+                )
+        if clear_call_logs and 'paper_tool_calls' in existing_tables:
+            conn.execute(f'DELETE FROM paper_tool_calls {where_ns}', params_ns)
+        conn.commit()
+    paper_competition.clear_leaderboard_cache()
+    rebuilt = []
+    if rebuild_bots:
+        key_namespaces = {
+            row.get('paper_namespace')
+            for row in store.list_records('key')
+            if row.get('key_type') == 'paper' and not row.get('revoked') and row.get('paper_namespace')
+        }
+        bot_namespaces = {row['namespace'] for row in existing_accounts if row.get('account_type') == 'bot'}
+        candidates = (key_namespaces | bot_namespaces)
+        if target_ns is not None:
+            candidates = {target_ns} if target_ns in candidates else set()
+        for ns in sorted(candidates):
+            paper_competition.ensure_bot_namespace(ns)
+            rebuilt.append(ns)
+    result = {
+        'cleared_accounts': len(existing_accounts),
+        'namespace': target_ns,
+        'cleared_call_logs': bool(clear_call_logs),
+        'rebuilt_bot_namespaces': rebuilt,
+    }
+    store.audit_safely(
+        'admin',
+        'paper_clear_accounts',
+        'completed',
+        request={'namespace': target_ns, 'clear_call_logs': bool(clear_call_logs), 'rebuild_bots': bool(rebuild_bots)},
+        result=result,
+    )
+    return result
+
+
 def maintenance_finances():
     """Cursor scans include debt-only and frozen accounts, without network I/O."""
     from . import paper

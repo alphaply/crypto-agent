@@ -18,7 +18,7 @@ Period = Literal['current_cycle', '7d', '30d', 'all']
 PERIODS = ('current_cycle', '7d', '30d', 'all')
 ZERO = Decimal(0)
 CURRENT_FIELDS = ('cash', 'available_cash', 'reserved_cash', 'debt', 'net_equity',
-                  'used_margin', 'unrealized_pnl', 'performance_pnl')
+                  'used_margin', 'unrealized_pnl', 'performance_pnl', 'competition_capital')
 
 
 def _decimal(value):
@@ -126,10 +126,12 @@ def _cycle(conn, event, epoch, fill, liquidation):
             state['closed_at'] = event['timestamp']
     state.update(quantity=str(qty), entry_fees=str(pending), net=str(total), issue=issue)
     conn.execute('''INSERT INTO paper_statistics_cycles
-        (namespace,user_id,cycle_key,epoch,first_event_id,last_event_id,closed_at,net,state)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(namespace,user_id,cycle_key)
-        DO UPDATE SET last_event_id=excluded.last_event_id,closed_at=excluded.closed_at,net=excluded.net,state=excluded.state''',
-        (ns, user, key, epoch, state['first_event_id'], event['id'], state['closed_at'],
+        (namespace,user_id,cycle_key,epoch,symbol,market_type,first_event_id,last_event_id,closed_at,net,state)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(namespace,user_id,cycle_key)
+        DO UPDATE SET symbol=COALESCE(paper_statistics_cycles.symbol,excluded.symbol),
+            market_type=COALESCE(paper_statistics_cycles.market_type,excluded.market_type),
+            last_event_id=excluded.last_event_id,closed_at=excluded.closed_at,net=excluded.net,state=excluded.state''',
+        (ns, user, key, epoch, fill.get('symbol'), market, state['first_event_id'], event['id'], state['closed_at'],
          None if issue else total.quantize(Decimal('.00000001')), json.dumps(state)))
     return fee, net if not issue else None, issue, 'missing_fee' if fee is None else None, None
 
@@ -166,10 +168,21 @@ def project_event(conn, event: dict, cursor_epoch: int | None) -> int | None:
         income_issue = fee_issue = count_issue = 'missing_fill_evidence'
     if epoch is None:
         income_issue = income_issue or 'unverified_account_epoch'
+    symbol = (fill.get('symbol') if isinstance(fill, dict) else None) or data.get('symbol')
+    market_type = (fill.get('market_type') if isinstance(fill, dict) else None) or ('swap' if is_liquidation else None)
+    action = (fill.get('action') if isinstance(fill, dict) else None) or ('liquidation' if is_liquidation else kind)
+    notional = None
+    if isinstance(fill, dict):
+        notional = _decimal(fill.get('notional'))
+        if notional is None:
+            px = _decimal(fill.get('price'))
+            amt = _decimal(fill.get('amount'))
+            if px is not None and amt is not None:
+                notional = abs(px * amt)
     conn.execute('''INSERT INTO paper_statistics_events
-        (event_id,namespace,user_id,timestamp,epoch,kind,is_fill,is_liquidation,fee,realized_net,raw_realized,interest,income_issue,fee_issue,count_issue)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
-        (eid, ns, user, event['timestamp'], epoch, kind, is_fill, is_liquidation,
+        (event_id,namespace,user_id,timestamp,epoch,kind,symbol,market_type,action,notional,is_fill,is_liquidation,fee,realized_net,raw_realized,interest,income_issue,fee_issue,count_issue)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+        (eid, ns, user, event['timestamp'], epoch, kind, symbol, market_type, action, notional, is_fill, is_liquidation,
          fee, realized, _decimal(fill.get('realized_pnl')) if fill else ZERO, interest, income_issue, fee_issue, count_issue))
     return epoch
 
@@ -331,6 +344,13 @@ def statistics(namespace=None, user_id=None, period: Period = 'current_cycle') -
         current_values['performance_pnl'] = None
     if ready and current_values['net_equity'] is None:
         reasons.append('current_valuation_incomplete')
+    cap = current_values.get('competition_capital')
+    perf_pnl = current_values.get('performance_pnl')
+    current_values['return_pct'] = (
+        _number(Decimal(str(perf_pnl)) / Decimal(str(cap)) * 100)
+        if perf_pnl is not None and cap is not None and cap > 0
+        else None
+    )
     current_values.update(account_count=coverage['accounts'], enabled_accounts=current['enabled_accounts'] if ready else None,
                           bankrupt_accounts=current['bankrupt_accounts'] if ready else None,
                           oldest_mark_at=current['oldest_mark_at'], valuation_status='complete' if ready and current_values['net_equity'] is not None else 'incomplete')

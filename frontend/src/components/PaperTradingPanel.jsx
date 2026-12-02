@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Checkbox, Empty, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, message } from 'antd';
-import { ApiOutlined, BankOutlined, CopyOutlined, KeyOutlined, LinkOutlined, PlusOutlined, ReloadOutlined, RobotOutlined, SearchOutlined, SettingOutlined, ToolOutlined } from '@ant-design/icons';
+import { ApiOutlined, BankOutlined, CopyOutlined, DeleteOutlined, KeyOutlined, LineChartOutlined, LinkOutlined, PlusOutlined, ReloadOutlined, RobotOutlined, SearchOutlined, SettingOutlined, ToolOutlined } from '@ant-design/icons';
 import { api } from '../lib/api';
 import { useLatestRequest } from '../hooks/useLatestRequest';
 import { formatPaperAmount, paperFilterCount, paperValuationIncomplete, paperValuationReasons } from '../lib/paperDisplay';
 import AuditDisclosure from './AuditDisclosure';
 import McpToolCatalog from './McpToolCatalog';
+import PaperAnalyticsPanel from './PaperAnalyticsPanel';
 import PaperDataPanel from './PaperDataPanel';
 import './PaperTradingPanel.css';
 
@@ -47,6 +48,10 @@ export default function PaperTradingPanel({
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
   const [selectedAccessKeyId, setSelectedAccessKeyId] = useState('');
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearScope, setClearScope] = useState('all');
+  const [clearCallLogs, setClearCallLogs] = useState(false);
+  const [clearConfirm, setClearConfirm] = useState('');
   const { begin, cancel } = useLatestRequest();
   const currentView = useRef(null);
 
@@ -121,7 +126,7 @@ export default function PaperTradingPanel({
   const moneyFields = { cash: label('账本现金 · USDT', 'Ledger cash · USDT'), debt: label('负债 · USDT', 'Debt · USDT') };
   const rateHints = {
     daily_interest_rate: settings ? label(`当前相当于每日 ${formatPercentHint(settings.daily_interest_rate)}`, `Equals ${formatPercentHint(settings.daily_interest_rate)} / day`) : '',
-    fee_rate: settings ? label(`当前相当于每笔 ${formatPercentHint(settings.fee_rate)}`, `Equals ${formatPercentHint(settings.fee_rate)} per fill`) : '',
+    fee_rate: settings ? label(`当前相当于每笔名义成交额 ${formatPercentHint(settings.fee_rate)}（按开/平仓成交名义金额计）`, `Equals ${formatPercentHint(settings.fee_rate)} of notional per fill`) : '',
     maintenance_margin_rate: settings ? label(`当前相当于 ${formatPercentHint(settings.maintenance_margin_rate)}`, `Equals ${formatPercentHint(settings.maintenance_margin_rate)}`) : '',
   };
   const numericField = (field, title, min, max, step) => (
@@ -188,10 +193,38 @@ export default function PaperTradingPanel({
     });
   }
   const hasBlockingIssue = readinessIssues.some((item) => item.severity === 'warning');
-  const showScopeFilter = activeTab === 'overview' || activeTab === 'accounts';
+  const showScopeFilter = activeTab === 'overview' || activeTab === 'analytics' || activeTab === 'accounts';
+
+  const handleClearAccounts = async () => {
+    const targetNamespace = clearScope === 'namespace' ? (namespace || '').trim() || null : null;
+    const ok = await mutate(async () => {
+      const { data } = await api.post('/mcp/paper/accounts/clear', {
+        confirm: clearConfirm.trim(),
+        namespace: targetNamespace,
+        clear_call_logs: clearCallLogs,
+      });
+      message.success(label(
+        `已清空 ${data.cleared_accounts} 个模拟账户${data.rebuilt_bot_namespaces?.length ? `，并重建 ${data.rebuilt_bot_namespaces.length} 个 Bot 账户` : ''}`,
+        `Cleared ${data.cleared_accounts} paper accounts${data.rebuilt_bot_namespaces?.length ? `, rebuilt ${data.rebuilt_bot_namespaces.length} bot account(s)` : ''}`
+      ));
+    });
+    if (ok) {
+      setClearOpen(false);
+      setClearConfirm('');
+    }
+  };
 
   const tabItems = [
     { key: 'overview', label: label('概览与明细', 'Overview & records') },
+    {
+      key: 'analytics',
+      label: (
+        <span className="paper-tab-label">
+          <LineChartOutlined />
+          {label('数据分析', 'Analytics')}
+        </span>
+      ),
+    },
     {
       key: 'accounts',
       label: (
@@ -297,6 +330,17 @@ export default function PaperTradingPanel({
         <PaperDataPanel namespace={namespace} userId={userId} revision={revision} zh={zh} maxLeverage={initial.max_leverage} onChanged={() => currentView.current?.()} />
       </div>
 
+      <div role="tabpanel" hidden={activeTab !== 'analytics'}>
+        <PaperAnalyticsPanel
+          namespace={namespace}
+          userId={userId}
+          revision={revision}
+          zh={zh}
+          onSelectAccount={(ns, uid) => { setNamespace(ns); setUserId(uid); }}
+          onClearUserFilter={() => setUserId('')}
+        />
+      </div>
+
       <div role="tabpanel" hidden={activeTab !== 'accounts'}>
         <section className="paper-accounts-section">
           <div className="paper-section-heading">
@@ -304,9 +348,14 @@ export default function PaperTradingPanel({
               <h3>{label('账户管理', 'Account management')}<span className="paper-heading-count">{format(total)}</span></h3>
               <p>{label('查看独立账本，展开账户了解持仓、付息提醒与审计记录。', 'Independent ledgers. Expand an account for holdings, interest and audit details.')}</p>
             </div>
-            <Button icon={<PlusOutlined />} disabled={!namespace || !userId} loading={busy} onClick={() => mutate(() => api.post(path({ namespace, user_id: userId })))}>
-              {label('按筛选 ID 开户', 'Create by selected ID')}
-            </Button>
+            <Space wrap>
+              <Button icon={<PlusOutlined />} disabled={!namespace || !userId} loading={busy} onClick={() => mutate(() => api.post(path({ namespace, user_id: userId })))}>
+                {label('按筛选 ID 开户', 'Create by selected ID')}
+              </Button>
+              <Button danger icon={<DeleteOutlined />} loading={busy} onClick={() => { setClearScope(namespace ? 'all' : 'all'); setClearCallLogs(false); setClearConfirm(''); setClearOpen(true); }}>
+                {label('清空模拟账户', 'Clear paper accounts')}
+              </Button>
+            </Space>
           </div>
           <Card size="small" className="paper-records-card">
             <Table
@@ -324,9 +373,11 @@ export default function PaperTradingPanel({
                 { title: label('可用现金', 'Available cash'), dataIndex: 'available_cash', render: number, align: 'right' },
                 { title: label('保证金', 'Margin'), dataIndex: 'used_margin', render: number, align: 'right' },
                 { title: label('负债', 'Debt'), dataIndex: 'debt', render: number, align: 'right' },
-                { title: label('净资产', 'Net equity'), dataIndex: 'net_equity', align: 'right', render: (v, r) => <div className="paper-cell-stack paper-align-right"><strong className={'paper-number' + (v != null && v < 0 ? ' paper-negative' : '')}>{format(v)}</strong>{paperValuationIncomplete(r) && <Tooltip title={paperValuationReasons(r, zh).join(' ') || undefined}><Tag color="orange">{label('估值不完整', 'Incomplete')}</Tag></Tooltip>}</div> },
+                { title: label('净资产', 'Net equity'), dataIndex: 'net_equity', align: 'right', sorter: (a, b) => (a.net_equity ?? -Infinity) - (b.net_equity ?? -Infinity), render: (v, r) => <div className="paper-cell-stack paper-align-right"><strong className={'paper-number' + (v != null && v < 0 ? ' paper-negative' : '')}>{format(v)}</strong>{paperValuationIncomplete(r) && <Tooltip title={paperValuationReasons(r, zh).join(' ') || undefined}><Tag color="orange">{label('估值不完整', 'Incomplete')}</Tag></Tooltip>}</div> },
+                { title: label('本轮总盈亏', 'Cycle PnL'), dataIndex: 'performance_pnl', align: 'right', sorter: (a, b) => (a.performance_pnl ?? -Infinity) - (b.performance_pnl ?? -Infinity), render: (v) => <span className={'paper-number' + (v != null && v > 0 ? ' paper-positive' : v != null && v < 0 ? ' paper-negative' : '')}>{v == null ? '—' : `${v > 0 ? '+' : v < 0 ? '-' : ''}${format(Math.abs(v))}`}</span> },
+                { title: label('收益率', 'Return'), dataIndex: 'return_pct', align: 'right', sorter: (a, b) => (a.return_pct ?? -Infinity) - (b.return_pct ?? -Infinity), render: (v) => <span className={'paper-number' + (v != null && v > 0 ? ' paper-positive' : v != null && v < 0 ? ' paper-negative' : '')}>{v == null ? '—' : `${v > 0 ? '+' : ''}${Number(v).toLocaleString(zh ? 'zh-CN' : 'en-US', { maximumFractionDigits: 2 })}%`}</span> },
                 { title: label('默认杠杆 / 市场', 'Default leverage / markets'), width: 145, render: (_, r) => <div className="paper-cell-stack"><span className="paper-number">{r.leverage != null ? format(r.leverage) + '×' : '—'}</span><span className="paper-cell-note">{r.markets?.map((v) => v === 'spot' ? label('现货', 'Spot') : v === 'swap' ? label('永续', 'Perpetual') : v).join(' · ') || '—'}</span>{paperFilterCount(r.filter) > 0 && <Tag>{label('历史过滤 ', 'Filtered ')}{paperFilterCount(r.filter)}</Tag>}</div> },
-                { title: label('操作', 'Actions'), width: 105, render: (_, r) => <Button size="small" onClick={() => openEditor(r)}>{label('调整账户', 'Adjust')}</Button> },
+                { title: label('操作', 'Actions'), width: 155, render: (_, r) => <Space size={4}><Button size="small" onClick={() => openEditor(r)}>{label('调整', 'Adjust')}</Button><Button size="small" type="link" onClick={() => { setNamespace(r.namespace); setUserId(r.user_id); setActiveTab('analytics'); }}>{label('看分析', 'Analytics')}</Button></Space> },
               ]}
               expandable={{
                 expandedRowRender: (r) => (
@@ -480,6 +531,30 @@ export default function PaperTradingPanel({
                   {numericField('maintenance_margin_rate', label('维持保证金比例（0.005 = 0.5%）', 'Maintenance rate (0.005 = 0.5%)'), .000001, .1, .001)}
                 </div>
                 <p>{label('仅支持 Binance 的 USDT 现货与线性永续。账户默认杠杆用于后续开仓，已有仓位保持各自参数。', 'Binance USDT spot and linear perpetuals only. Account default leverage applies to new entries; existing positions retain their parameters.')}</p>
+                {(() => {
+                  const feeRate = Number(settings.fee_rate ?? 0);
+                  const notional20x = 1000 * 20;
+                  const openFee20x = notional20x * feeRate;
+                  const marginInside = 1000 / (1 + 20 * feeRate);
+                  const feeInside = 1000 - marginInside;
+                  return (
+                    <div className="paper-fee-example">
+                      <div>
+                        <strong>{label('手续费扣除说明：', 'Fee calculation: ')}</strong>
+                        {label(
+                          '手续费 = 名义成交金额 × 手续费比例。按 margin_amount（合约保证金预算）或现货买入 quote_amount 下单时，开仓手续费内扣，总支出严格等于预算；按 amount（币数）或合约 quote_amount（名义价值）下单时，手续费从可用余额另扣。',
+                          'Fee = notional × fee rate. When sizing with margin_amount (swap margin budget) or spot buy quote_amount, entry fee is deducted inside the budget so total cash spent equals the budget; sizing by amount (base units) or swap quote_amount charges fee separately.'
+                        )}
+                      </div>
+                      <div>
+                        {label(
+                          `示例（按当前费率 ${formatPercentHint(feeRate)}）：用 1,000 USDT · 20× 做多合约时，名义价值约 ${format(notional20x)} USDT；若指定 margin_amount=1000，则实际保证金 ${format(marginInside)} USDT + 开仓手续费 ${format(feeInside)} USDT = 1,000 USDT（按 quote_amount=20000 另扣则总扣约 ${format(1000 + openFee20x)} USDT）。`,
+                          `Example (${formatPercentHint(feeRate)}): With 1,000 USDT at 20× swap, margin_amount=1000 splits into ${format(marginInside)} USDT margin + ${format(feeInside)} USDT entry fee; quote_amount=20000 reserves 1,000 margin + ${format(openFee20x)} fee.`
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </section>
             </div>
             <div className="paper-settings-save">
@@ -518,6 +593,48 @@ export default function PaperTradingPanel({
             <div className="form-field"><label>{label('允许市场', 'Allowed markets')}</label><Checkbox.Group value={editing.markets} options={[{ value: 'spot', label: label('现货', 'Spot') }, { value: 'swap', label: label('合约', 'Perpetual') }]} onChange={(v) => edit('markets', v)} /></div>
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={clearOpen}
+        title={label('清空模拟盘账户', 'Clear paper trading accounts')}
+        onCancel={() => { setClearOpen(false); setClearConfirm(''); }}
+        okText={label('确认清空', 'Confirm clear')}
+        okButtonProps={{ danger: true, disabled: clearConfirm.trim() !== 'CLEAR' }}
+        confirmLoading={busy}
+        onOk={handleClearAccounts}
+      >
+        <div className="paper-clear-modal">
+          <Alert
+            type="warning"
+            showIcon
+            title={label('此操作将删除所选范围内的所有账户、持仓、委托、成交历史与统计数据', 'This removes all accounts, positions, orders, trade events, and stats in scope')}
+            description={label('模拟交易规则设置与 Paper Key 会保留；活跃 Paper Key 对应的 Bot 默认账户将自动按当前开户资金重建。', 'Paper trading rules and Paper Keys are preserved; Bot accounts for active Paper Keys will be rebuilt with current initial cash.')}
+          />
+          <div className="form-field">
+            <label>{label('清空范围', 'Clear scope')}</label>
+            <Select
+              value={clearScope}
+              onChange={setClearScope}
+              options={[
+                { value: 'all', label: label('全部命名空间（清空所有 Paper Trade 账户）', 'All namespaces (all paper accounts)') },
+                ...(namespace ? [{ value: 'namespace', label: label(`仅当前命名空间 (${namespace})`, `Current namespace only (${namespace})`) }] : []),
+              ]}
+            />
+          </div>
+          <Checkbox checked={clearCallLogs} onChange={(e) => setClearCallLogs(e.target.checked)}>
+            {label('同时清空 MCP 工具调用统计日志（默认保留调用量分析数据）', 'Also clear MCP tool call logs (kept by default for usage analytics)')}
+          </Checkbox>
+          <div className="form-field">
+            <label>{label('请输入 CLEAR 确认执行', 'Type CLEAR to confirm')}</label>
+            <Input
+              aria-label={label('清空确认词', 'Clear confirmation')}
+              placeholder="CLEAR"
+              value={clearConfirm}
+              onChange={(e) => setClearConfirm(e.target.value)}
+            />
+          </div>
+        </div>
       </Modal>
     </div>
   );
