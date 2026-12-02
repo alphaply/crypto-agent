@@ -5,7 +5,6 @@ from string import Formatter
 
 from backend.utils.logger import setup_logger
 from backend.utils.prompt_utils import render_prompt
-from backend.utils.event_time import EVENT_TIME_POLICY
 
 logger = setup_logger(__name__)
 
@@ -127,22 +126,16 @@ def render_decision_prompt(template: str, memory: DecisionMemory, **values) -> s
     if values.get('exit_mode') == 'independent_exits':
         template = template.replace('最近三轮决策摘要（历史计划，不是成交证明）', recent_title)
     fields = prompt_fields(template)
+    recent_value = str(memory.recent_summaries_text or '').strip()
+    if recent_value == '（最近摘要已纳入短期记忆）':
+        recent_value = ''
     # Retired variables resolve to empty text even in old inline custom templates.
     values.update(history_text='', short_memory_text=memory.short_memory_text,
-                  recent_summaries_text=memory.recent_summaries_text)
+                  recent_summaries_text=recent_value)
     values['trading_rules_text'] = ''
     prompt = render_prompt(template, **values).strip()
     if memory.task_history_text:
         prompt += '\n\n## 当前任务历史统计\n' + memory.task_history_text
-    sections = (
-        ('short_memory_text', 'Short-term memory'),
-        ('recent_summaries_text', recent_title),
-    )
-    for field, title in sections:
-        if field not in fields:
-            prompt += f'\n\n## {title}\n{getattr(memory, field)}'
-    if values.get('exit_mode') == 'independent_exits':
-        from backend.utils.trading_policy import INDEPENDENT_RUNTIME_POLICY
-        prompt += '\n\n## 当前退出工具事实\n' + INDEPENDENT_RUNTIME_POLICY
-    from backend.utils.trading_policy import TOOL_EXECUTION_POLICY
-    return prompt + '\n\n## 工具执行约定\n' + TOOL_EXECUTION_POLICY + '\n\n' + EVENT_TIME_POLICY
+    if 'short_memory_text' not in fields and str(memory.short_memory_text or '').strip():
+        prompt += f'\n\n## Short-term memory\n{memory.short_memory_text}'
+    return prompt

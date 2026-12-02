@@ -3,6 +3,10 @@ from datetime import datetime, timezone
 
 
 EVENT_TIME_POLICY_VERSION = 'source-time-v1'
+EVENT_TIME_BRIEF_HINT = (
+    '时间提示：新闻与日历保留原时区（如 UTC），切勿把 UTC 直接当北京时间；'
+    'upcoming 表示预定时刻未到，scheduled_time_reached 不证明已公布。'
+)
 EVENT_TIME_POLICY = """事件时间规则：引用新闻或日历时间时保留来源提供的日期和时区（UTC、明确偏移或美东等），不能只保留钟点，也不能将 UTC 直接视为北京时间。
 比较事件与当前时间须按明确时区换算同一瞬间；例如 2026-10-29 12:30 UTC 是北京时间当日20:30，并非北京时间12:30。
 保留原时区表达，不默认统一改为北京时间；原文缺少时区或日期时不得猜测补全。已提供的北京时间不要再次加8小时。

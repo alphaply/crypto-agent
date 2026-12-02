@@ -27,9 +27,10 @@ def test_chat_only_announces_execution_after_approval(monkeypatch, approved):
     assert result['messages'][0].tool_call_id == 'call-a'
 
 
-def test_prompt_explains_execution_without_forcing_a_trade():
+def test_prompt_renders_custom_template_without_auto_appended_footer():
     from backend.agent.decision_context import DecisionMemory, render_decision_prompt
-    prompt = render_decision_prompt('Custom task for {symbol}', DecisionMemory('', ''), symbol='ETH/USDT')
-    assert 'Custom task for ETH/USDT' in prompt
-    assert '正文或代码块中写工具名、参数或 JSON 不会执行操作' in prompt
-    assert '无需操作时直接说明等待原因，不必调用交易工具' in prompt
+    prompt = render_decision_prompt('Custom task for {symbol}', DecisionMemory('', '（最近摘要已纳入短期记忆）'), symbol='ETH/USDT', exit_mode='independent_exits')
+    assert prompt == 'Custom task for ETH/USDT'
+    assert '正文或代码块中写工具名、参数或 JSON 不会执行操作' not in prompt
+    assert '当前退出工具事实' not in prompt
+    assert '事件时间规则' not in prompt

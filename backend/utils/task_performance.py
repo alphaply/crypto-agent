@@ -201,11 +201,11 @@ def _real_history(config_id, symbols, end_ms):
         sync = [{'symbol': r['symbol'], **json.loads(r['payload'])} for r in conn.execute('''SELECT symbol,payload FROM execution_sync
             WHERE account_scope=%s AND (symbol=ANY(%s) OR split_part(symbol,':',1)=ANY(%s))''',
             (scope,symbols,[s for s in symbols if ':' not in s]))]
-    for symbol in sorted({r['symbol'] for r in rows}):
-        rebuilt = reconstruct_cycles(config_id, 0, end_ms, scope, symbol)
-        # A manual or unattributed exit is not a task trading outcome.
-        cycles.extend(c for c in rebuilt['completed'] if all(e['owner_known'] for e in c['events']))
-        scans.append(rebuilt['scan_complete'])
+        for symbol in sorted({r['symbol'] for r in rows}):
+            rebuilt = reconstruct_cycles(config_id, 0, end_ms, scope, symbol, read_conn=conn, include_protection=False)
+            # A manual or unattributed exit is not a task trading outcome.
+            cycles.extend(c for c in rebuilt['completed'] if all(e['owner_known'] for e in c['events']))
+            scans.append(rebuilt['scan_complete'])
     return fills, cycles, all(scans), sync
 
 

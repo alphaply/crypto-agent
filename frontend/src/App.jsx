@@ -63,7 +63,7 @@ function PublicShell({ authenticated, onLogout }) {
 
   const actions = (
     <Space wrap>
-      <Button onClick={() => navigate('/console/chat')}>{t('openConsole')}</Button>
+      <Button onClick={() => navigate('/console/config')}>{t('openConsole')}</Button>
       {authenticated ? <Button onClick={onLogout}>{t('logout')}</Button> : null}
     </Space>
   );
@@ -97,7 +97,7 @@ function ConsoleShell({ token, bootstrapping, onLogin, onLogout }) {
 
   const activeKey = useMemo(() => {
     const match = items.find((item) => location.pathname.startsWith(item.key));
-    return match?.key || '/console/chat';
+    return match?.key || '/console/config';
   }, [items, location.pathname]);
 
   const actions = (
@@ -123,6 +123,7 @@ function ConsoleShell({ token, bootstrapping, onLogin, onLogout }) {
 
 export default function App() {
   const navigate = useNavigate();
+  const location = useLocation();
   const token = useSyncExternalStore(subscribeAuthToken, readAuthToken);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [setupStatus, setSetupStatus] = useState(null);
@@ -174,7 +175,10 @@ export default function App() {
   const handleLogin = async (password) => {
     const response = await api.post('/auth/login', { password });
     setApiToken(response.data.token);
-    navigate('/console/chat');
+    const currentPath = location.pathname;
+    if (!currentPath.startsWith('/console/') || currentPath === '/console/') {
+      navigate('/console/config', { replace: true });
+    }
   };
 
   const handleLogout = () => {
@@ -216,7 +220,7 @@ export default function App() {
           />
         }
       >
-        <Route index element={<Navigate to="/console/chat" replace />} />
+        <Route index element={<Navigate to="/console/config" replace />} />
         <Route path="chat" element={<ChatPage token={token} />} />
         <Route path="agents" element={<AgentsPage authenticated={Boolean(token)} />} />
         <Route path="config" element={<AdminPage />} />

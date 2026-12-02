@@ -29,17 +29,27 @@ def _rows(config_id, end_ms, scope, symbol, maximum, read_conn, *, account_wide=
     symbol_column = "split_part(f.symbol, ':', 1)" if account_wide and symbol and ':' not in symbol else 'f.symbol'
     with (nullcontext(read_conn) if read_conn is not None else get_db_conn()) as conn:
         with _stream(conn,
-            'SELECT f.storage_id AS fill_rowid,l.storage_id AS link_rowid,f.account_scope,f.symbol,f.trade_id,f.order_id,f.config_id,f.timestamp_ms,l.role FROM execution_fills f LEFT JOIN execution_order_links l ON f.account_scope=l.account_scope AND f.symbol=l.symbol AND f.order_id=l.order_id WHERE '
+            'SELECT f.storage_id AS fill_rowid,l.storage_id AS link_rowid,f.account_scope,f.symbol,f.trade_id,f.order_id,f.config_id,f.timestamp_ms,l.role,'
+            'CASE WHEN octet_length(f.payload)<=65536 THEN f.payload END AS inline_payload,'
+            'CASE WHEN l.storage_id IS NOT NULL AND octet_length(l.payload)<=65536 THEN l.payload END AS inline_link_metadata '
+            'FROM execution_fills f LEFT JOIN execution_order_links l ON f.account_scope=l.account_scope AND f.symbol=l.symbol AND f.order_id=l.order_id WHERE '
             + owner_filter + f' AND f.timestamp_ms<%s AND (%s::text IS NULL OR f.account_scope=%s) AND (%s::text IS NULL OR {symbol_column}=%s) ORDER BY f.timestamp_ms,LENGTH(f.trade_id),f.trade_id',
             (scope if account_wide else config_id,end_ms,scope,scope,symbol,symbol)) as records:
             for record in records:
                 row = dict(record)
+                inline_payload = row.pop('inline_payload', None)
+                inline_link_metadata = row.pop('inline_link_metadata', None)
                 with ExitStack() as stack:
                     try:
-                        row['payload'] = stack.enter_context(bounded_text(
+                        row['payload'] = inline_payload if inline_payload is not None else stack.enter_context(bounded_text(
                             conn,'execution_fills','payload',row['fill_rowid'],limit=maximum))
-                        row['link_metadata'] = stack.enter_context(bounded_text(
-                            conn,'execution_order_links','payload',row['link_rowid'],limit=maximum)) if row['link_rowid'] is not None else None
+                        if row['link_rowid'] is None:
+                            row['link_metadata'] = None
+                        elif inline_link_metadata is not None:
+                            row['link_metadata'] = inline_link_metadata
+                        else:
+                            row['link_metadata'] = stack.enter_context(bounded_text(
+                                conn,'execution_order_links','payload',row['link_rowid'],limit=maximum))
                         row['payload_bytes'] = len(row['payload'].encode('utf-8'))
                         row['metadata_bytes'] = len((row['link_metadata'] or '').encode('utf-8'))
                     except CapacityBusy as exc:
@@ -100,7 +110,7 @@ def _protection(cycle, config_id, maximum, read_conn):
 
 
 def reconstruct_cycles(config_id,start_ms,end_ms,scope=None,symbol=None,*,cycle_sink=None,read_conn=None,
-                       account_wide=False):
+                       account_wide=False,include_protection:bool=True):
     from backend.utils.execution_ledger import number
     maximum = 4*1024*1024
     rows = _rows(config_id,end_ms,scope,symbol,maximum,read_conn,account_wide=account_wide)
@@ -239,7 +249,7 @@ def reconstruct_cycles(config_id,start_ms,end_ms,scope=None,symbol=None,*,cycle_
                 if (account_wide or cycle['owned_entry'] and not cycle['foreign_entry']) and not cycle['incomplete']:
                     # Account statistics use actual fills. Task-specific intent
                     # revisions are not a shared account's protection history.
-                    if account_wide:
+                    if account_wide or not include_protection:
                         cycle['protection_history'] = []
                     elif not _protection(cycle,config_id,maximum,read_conn):
                         scan_complete,reason_code=False,'cycle_protection_budget'

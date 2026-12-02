@@ -102,7 +102,9 @@ class MarketSmcFormattingTests(unittest.TestCase):
 
         self.assertIn("SMC:", text)
         self.assertIn("Liquidity/IFVG:", text)
-        self.assertIn("100=2284.2", text)
+        self.assertNotIn("100=2284.2", text)
+        self.assertIn("20=2283.3", text)
+        self.assertIn("[Stop-Loss Buffer & Key Levels]", text)
         self.assertIn("Recent 10 candles", text)
         self.assertIn("[7,8,6,7.5]", text)
         self.assertNotIn("[6,7,5,6.5]", text)

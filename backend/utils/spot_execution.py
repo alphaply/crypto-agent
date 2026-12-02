@@ -20,6 +20,106 @@ from backend.utils.spot_portfolio import get_config_symbols, normalize_spot_symb
 current_spot_cycle_id: ContextVar[str | None] = ContextVar("spot_cycle_id", default=None)
 
 
+def spot_symbol_order_limits(exchange, symbol: str) -> dict:
+    """Read exchange minimum quantity and minimum notional/cost thresholds for a spot pair."""
+    base = symbol.split('/')[0] if '/' in symbol else symbol
+    quote = symbol.split('/')[-1].split(':')[0] if '/' in symbol else 'USDT'
+    market = None
+    try:
+        if exchange is not None:
+            markets = getattr(exchange, 'markets', None)
+            if isinstance(markets, dict) and symbol in markets:
+                market = markets[symbol]
+            elif hasattr(exchange, 'market'):
+                market = exchange.market(symbol)
+    except Exception:
+        market = None
+    if not isinstance(market, dict):
+        return {'symbol': symbol, 'available': False, 'min_amount': None, 'max_amount': None,
+                'min_cost': None, 'base': base, 'quote': quote}
+
+    def _finite_pos(val):
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) and num > 0 else None
+
+    limits = market.get('limits') or {}
+    min_amount = _finite_pos((limits.get('amount') or {}).get('min'))
+    max_amount = _finite_pos((limits.get('amount') or {}).get('max'))
+    min_cost = _finite_pos((limits.get('cost') or {}).get('min'))
+    if min_cost is None:
+        filters = ((market.get('info') or {}).get('filters') or [])
+        if isinstance(filters, list):
+            for flt in filters:
+                if not isinstance(flt, dict):
+                    continue
+                if flt.get('filterType') in {'NOTIONAL', 'MIN_NOTIONAL'}:
+                    min_cost = _finite_pos(flt.get('minNotional'))
+                    if min_cost is not None:
+                        break
+    return {
+        'symbol': symbol,
+        'available': min_amount is not None or min_cost is not None,
+        'min_amount': min_amount,
+        'max_amount': max_amount,
+        'min_cost': min_cost,
+        'base': market.get('base') or base,
+        'quote': market.get('quote') or quote,
+    }
+
+
+def validate_spot_buy_limits(exchange, symbol: str, amount: float, price: float) -> None:
+    """Reject spot orders below exchange min quantity or min notional before submission."""
+    limits = spot_symbol_order_limits(exchange, symbol)
+    if not limits.get('available'):
+        return
+    try:
+        formatted_amount = float(exchange.amount_to_precision(symbol, float(amount))) if hasattr(exchange, 'amount_to_precision') else float(amount)
+    except Exception:
+        formatted_amount = float(amount)
+    try:
+        formatted_price = float(exchange.price_to_precision(symbol, float(price))) if hasattr(exchange, 'price_to_precision') else float(price)
+    except Exception:
+        formatted_price = float(price)
+    if not (math.isfinite(formatted_amount) and formatted_amount > 0 and math.isfinite(formatted_price) and formatted_price > 0):
+        raise ValueError(f'{symbol} 下单数量或价格无效（amount={amount}, price={price}）')
+    min_amount = limits.get('min_amount')
+    if min_amount is not None and formatted_amount < min_amount - 1e-12:
+        raise ValueError(
+            f'{symbol} 现货下单数量 {formatted_amount:g} {limits["base"]} 低于交易所最小下单量 {min_amount:g} {limits["base"]}'
+        )
+    max_amount = limits.get('max_amount')
+    if max_amount is not None and formatted_amount > max_amount + 1e-12:
+        raise ValueError(
+            f'{symbol} 现货下单数量 {formatted_amount:g} {limits["base"]} 超过交易所最大下单量 {max_amount:g} {limits["base"]}'
+        )
+    min_cost = limits.get('min_cost')
+    notional = formatted_amount * formatted_price
+    if min_cost is not None and notional < min_cost - 1e-8:
+        raise ValueError(
+            f'{symbol} 现货下单金额 {notional:g} {limits["quote"]} 低于交易所最小下单金额 {min_cost:g} {limits["quote"]}'
+        )
+
+
+def format_spot_order_limits_text(exchange, symbols: list[str]) -> str:
+    """Format exchange minimum order quantity and notional constraints for prompt guidance."""
+    items = []
+    for sym in symbols:
+        limits = spot_symbol_order_limits(exchange, sym)
+        if not limits.get('available'):
+            continue
+        parts = []
+        if limits.get('min_amount') is not None:
+            parts.append(f'最小数量 {limits["min_amount"]:g} {limits["base"]}')
+        if limits.get('min_cost') is not None:
+            parts.append(f'最小金额 {limits["min_cost"]:g} {limits["quote"]}')
+        if parts:
+            items.append(f'{sym}（{"，".join(parts)}）')
+    return '；'.join(items)
+
+
 def resolve_spot_symbol(config: dict, requested: str | None = None) -> str:
     allowed = get_config_symbols(config)
     if not allowed:

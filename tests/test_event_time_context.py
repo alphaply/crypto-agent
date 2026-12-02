@@ -31,6 +31,8 @@ def test_source_display_preserves_offset_and_never_guesses(value, expected):
 
 def test_gdp_read_only_replay_before_and_after_scheduled_instant():
     from backend.agent.decision_context import DecisionMemory, render_decision_prompt
+    from backend.utils.event_time import EVENT_TIME_BRIEF_HINT
+    from backend.utils.formatters import format_market_data_to_text
     snapshot = {'as_of': '2026-10-29T05:00:00Z', 'events': [GDP]}
     original = deepcopy(snapshot)
     before = datetime.fromisoformat('2026-10-29T13:00:00+08:00')
@@ -39,7 +41,11 @@ def test_gdp_read_only_replay_before_and_after_scheduled_instant():
     assert '2026-10-29 12:30:00 UTC' in prompt
     assert 'upcoming（预定时刻未到）' in prompt
     assert '快照采集时间（非事件公布时间）' in prompt
-    assert EVENT_TIME_POLICY in prompt
+    assert EVENT_TIME_POLICY not in prompt
+    news_text = format_market_data_to_text({'news_context': {'time_context': context, 'headlines': ['GDP'], 'available': True}})
+    assert EVENT_TIME_BRIEF_HINT in news_text
+    no_news_text = format_market_data_to_text({'current_price': 100})
+    assert EVENT_TIME_BRIEF_HINT not in no_news_text
     assert 'scheduled_time_reached（预定时刻已到' not in context
     after = news_time_context(snapshot, now=datetime.fromisoformat('2026-10-29T20:30:00+08:00'))
     assert 'scheduled_time_reached（预定时刻已到，不证明实际公布）' in after

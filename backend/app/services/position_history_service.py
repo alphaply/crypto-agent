@@ -36,7 +36,7 @@ def _real_events(conn, config_id, symbols, scope, end_ms):
     foreign, incomplete, incomplete_trades = set(), set(), set()
     external_trades_by_symbol: dict[str, set[str]] = {}
     for symbol in {r['symbol'] for r in rows}:
-        cycles = reconstruct_cycles(config_id, 0, end_ms + 1, scope, symbol, read_conn=conn)
+        cycles = reconstruct_cycles(config_id, 0, end_ms + 1, scope, symbol, read_conn=conn, include_protection=False)
         for cycle in cycles['excluded_cycles'] + cycles['completed'] + cycles['open_cycles']:
             if cycle.get('incomplete'):
                 incomplete_trades.update((symbol, str(e['trade_id'])) for e in cycle['events'])

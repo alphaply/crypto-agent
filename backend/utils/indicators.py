@@ -284,6 +284,43 @@ def build_agent_indicator_context(
             'to_low_atr': in_atr(price - previous_low),
         }
 
+    key_levels = {}
+    if 'time' in df and len(df) >= 2:
+        times_utc = pd.to_datetime(df['time'], utc=True, errors='coerce')
+        valid_times = times_utc.dropna()
+        if len(valid_times) >= 2:
+            step = valid_times.diff().dropna().median()
+            last_time = valid_times.iloc[-1]
+            if pd.notna(step) and step <= pd.Timedelta(hours=4):
+                sub_24h = df.loc[times_utc > (last_time - pd.Timedelta(hours=24))]
+                if not sub_24h.empty:
+                    h24 = float(sub_24h['high'].max())
+                    l24 = float(sub_24h['low'].min())
+                    key_levels['range_24h'] = {
+                        'high': smart_fmt(h24),
+                        'low': smart_fmt(l24),
+                        'to_high_pct': rounded((h24 / price - 1) * 100, 2) if price > 0 else None,
+                        'to_low_pct': rounded((price / l24 - 1) * 100, 2) if l24 > 0 else None,
+                        'to_high_atr': in_atr(h24 - price),
+                        'to_low_atr': in_atr(price - l24),
+                    }
+            if pd.notna(step) and step <= pd.Timedelta(days=1):
+                days_utc = times_utc.dt.floor('D')
+                prev_day = last_time.floor('D') - pd.Timedelta(days=1)
+                sub_pd = df.loc[days_utc == prev_day]
+                if not sub_pd.empty:
+                    pdh = float(sub_pd['high'].max())
+                    pdl = float(sub_pd['low'].min())
+                    key_levels['prev_day'] = {
+                        'pdh': smart_fmt(pdh),
+                        'pdl': smart_fmt(pdl),
+                        'to_pdh_pct': rounded((pdh / price - 1) * 100, 2) if price > 0 else None,
+                        'to_pdl_pct': rounded((price / pdl - 1) * 100, 2) if pdl > 0 else None,
+                        'to_pdh_atr': in_atr(pdh - price),
+                        'to_pdl_atr': in_atr(price - pdl),
+                    }
+
+    has_atr = np.isfinite(atr_value) and atr_value > 0
     return {
         'regime': build_market_regime_context(df),
         'trend': {
@@ -302,8 +339,15 @@ def build_agent_indicator_context(
         'volatility': {
             'atr_pct': rounded(atr_value / price * 100),
             'last_range_atr': in_atr(float(df['high'].iloc[-1] - df['low'].iloc[-1])),
+            'atr_1_5x': smart_fmt(atr_value * 1.5) if has_atr else None,
+            'atr_1_5x_pct': rounded(atr_value * 1.5 / price * 100, 2) if has_atr and price > 0 else None,
+            'atr_2_0x': smart_fmt(atr_value * 2.0) if has_atr else None,
+            'atr_2_0x_pct': rounded(atr_value * 2.0 / price * 100, 2) if has_atr and price > 0 else None,
+            'atr_2_5x': smart_fmt(atr_value * 2.5) if has_atr else None,
+            'atr_2_5x_pct': rounded(atr_value * 2.5 / price * 100, 2) if has_atr and price > 0 else None,
         },
         'prior_range_20': prior_range,
+        'key_levels': key_levels,
     }
 
 

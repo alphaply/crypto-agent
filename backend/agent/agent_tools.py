@@ -291,7 +291,8 @@ def open_position_spot_dca(orders: List[OpenOrderSpotDCA], config_id: str, symbo
     ensure_execution_enabled()
     from backend.config import config as global_config
     from backend.utils.spot_execution import (resolve_spot_symbol, reserve_spot_batch, finish_spot_reservation,
-                                               reconcile_spot_reservations, spot_client_order_id)
+                                               reconcile_spot_reservations, spot_client_order_id,
+                                               validate_spot_buy_limits)
     from backend.utils.trade_operations import current_operation_id, run_once, tool_result_status
 
     agent_config = global_config.get_config_by_id(config_id) or {}
@@ -321,6 +322,8 @@ def open_position_spot_dca(orders: List[OpenOrderSpotDCA], config_id: str, symbo
         requested = sum(op.entry_price * op.amount for op in orders)
         if not math.isfinite(available) or available < requested:
             raise ValueError(f'现货可用计价币余额不足：可用 {available:g}，组合订单需要 {requested:g}')
+        for op in orders:
+            validate_spot_buy_limits(market_tool.exchange, op.symbol, op.amount, op.entry_price)
     except Exception as exc:
         for index in range(len(orders)):
             finish_spot_reservation(config_id, f'{parent_id}:{index}', 'released')

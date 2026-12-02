@@ -23,7 +23,8 @@ MEMORY = decision_context.DecisionMemory('dynamic-memory', 'recent-decisions', '
 def test_retired_sections_removed_without_losing_active_context(template):
     prompt = decision_context.render_decision_prompt(template, MEMORY, symbol='ETH/USDT', positions_text='live-position')
     assert 'ETH/USDT' in prompt and 'live-position' in prompt
-    assert all(prompt.count(text) == 1 for text in ('dynamic-memory', 'recent-decisions'))
+    assert prompt.count('dynamic-memory') == 1
+    assert 'recent-decisions' not in prompt
     assert 'human-rule' not in prompt
     for retired in ('Daily Memory', 'daily memory', '暂无历史记录', '{history_text}', 'Old subsection', 'stale', '每日记忆', 'old review', '自定义历史标题'):
         assert retired not in prompt
@@ -65,7 +66,8 @@ def test_actual_trade_and_bound_chat_prompt_remove_daily_sections(tmp_path, monk
     assert isinstance(prompt, expected) and prompt.additional_kwargs['is_instruction']
     assert 'keep-this' in prompt.content and 'Daily Memory' not in prompt.content
     assert 'history_context' not in result.model_dump()
-    assert all(prompt.content.count(text) == 1 for text in ('dynamic-memory', 'recent-decisions'))
+    assert prompt.content.count('dynamic-memory') == 1
+    assert 'recent-decisions' not in prompt.content
     assert 'human-rule' not in prompt.content
 
 

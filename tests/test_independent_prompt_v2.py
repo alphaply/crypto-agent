@@ -16,9 +16,11 @@ def test_independent_defaults_allow_cross_run_exit(mode, prompt_file):
     text = render_decision_prompt(template, DecisionMemory('', ''), balance=100,
                                   exit_mode='independent_exits')
     assert '可先入场、成交后另设退出' in text
-    assert '已成交可在本轮 close，也可后续轮次' in text
     assert '保护无法落实或约束冲突就等待' not in text
-    assert '固定档不会自动按比例缩量或补量' in text
+    assert 'close_all' not in text and '提交成功均不等于成交' not in text
+    assert '当前退出工具事实' not in text
+    assert '工具执行约定' not in text
+    assert '事件时间规则' not in text
 
 
 def test_attached_defaults_and_custom_source_are_preserved(tmp_path):
@@ -29,8 +31,11 @@ def test_attached_defaults_and_custom_source_are_preserved(tmp_path):
     source.write_text('我的交易原则：{symbol}', encoding='utf-8')
     template = resolve_prompt_template({'exit_mode': 'independent_exits', 'prompt_file': str(source)}, 'REAL', root, Mock())
     assert template == '我的交易原则：{symbol}'
-    text = render_decision_prompt(template, DecisionMemory('', ''), symbol='ETH/USDT', exit_mode='independent_exits')
-    assert '我的交易原则：ETH/USDT' in text and '当前退出模式为 independent_exits' in text
+    text = render_decision_prompt(template, DecisionMemory('', '（最近摘要已纳入短期记忆）'), symbol='ETH/USDT', exit_mode='independent_exits')
+    assert '我的交易原则：ETH/USDT' in text
+    assert '当前退出模式为 independent_exits' not in text
+    assert '近期已发布策略摘要' not in text
+    assert '（最近摘要已纳入短期记忆）' not in text
     assert source.read_text(encoding='utf-8') == template
 
 

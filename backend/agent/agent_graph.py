@@ -673,7 +673,7 @@ def start_node(state: AgentState, config: RunnableConfig, *, require_fresh: bool
     # Historical performance/closed-position detail is compressed by memory updates;
     # tool interfaces and execution semantics are carried by native tool descriptions.
     if trade_mode == 'SPOT_DCA':
-        from backend.utils.spot_execution import spot_budget_status
+        from backend.utils.spot_execution import spot_budget_status, format_spot_order_limits_text
         budget_status = spot_budget_status(config_id, agent_config, configurable.get('spot_cycle_id'))
         quote = symbol.split('/')[-1]
         system_prompt += (
@@ -681,6 +681,12 @@ def start_node(state: AgentState, config: RunnableConfig, *, require_fresh: bool
             f'每次运行预算 {dca_budget} {quote} 由所有标的共享，由你分配；本轮重试和多次工具调用不重置额度。'
             f'任务累计预算：{agent_config.get("dca_budget") if agent_config.get("dca_budget") is not None else "未设置"} {quote}。'
         )
+        try:
+            limits_text = format_spot_order_limits_text(getattr(market_tool, 'exchange', None), symbols)
+        except Exception:
+            limits_text = ''
+        if limits_text:
+            system_prompt += f'\n交易所最小订单限制（拆单/分配不得低于以下门槛）：{limits_text}。'
         if '{positions_text}' not in prompt_template:
             system_prompt += '\n\n## 当前持仓\n' + positions_text
         system_prompt += (

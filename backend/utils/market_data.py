@@ -486,10 +486,42 @@ class MarketTool:
                 sentiment['ratio_details'][key] = detail
                 sentiment[key] = detail['value'] if detail['available'] else 'N/A'
 
+            sentiment['oi_change'] = self._compute_oi_change(clean_symbol, int(time.time() * 1000))
+
         except Exception as e:
             logger.debug(f"Binance Specific Sentiment Fetch Failed: {e}")
             
         return sentiment
+
+    def _compute_oi_change(self, clean_symbol: str, now_ms: int) -> dict:
+        """Compute 1h and 4h open-interest percentage changes from Binance USDM history."""
+        try:
+            rows = self.exchange.fapiDataGetOpenInterestHist({'symbol': clean_symbol, 'period': '1h', 'limit': 5})
+        except Exception as exc:
+            logger.debug(f'Binance OI history unavailable: {type(exc).__name__}')
+            return {'available': False, '1h_pct': None, '4h_pct': None, 'reason': 'fetch failed'}
+        points = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                ts = int(row['timestamp'])
+                val = float(row.get('sumOpenInterest', row.get('openInterest')))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(val) and val > 0 and 0 < ts <= now_ms:
+                points[ts] = val
+        if not points:
+            return {'available': False, '1h_pct': None, '4h_pct': None, 'reason': 'missing or invalid data'}
+        latest_ts = max(points)
+        if now_ms - latest_ts > 7_200_000:
+            return {'available': False, '1h_pct': None, '4h_pct': None, 'reason': 'stale >2h'}
+        latest_val = points[latest_ts]
+        prev_1h = points.get(latest_ts - 3_600_000)
+        prev_4h = points.get(latest_ts - 14_400_000)
+        pct_1h = round((latest_val / prev_1h - 1) * 100, 2) if prev_1h and prev_1h > 0 else None
+        pct_4h = round((latest_val / prev_4h - 1) * 100, 2) if prev_4h and prev_4h > 0 else None
+        return {'available': pct_1h is not None or pct_4h is not None, '1h_pct': pct_1h, '4h_pct': pct_4h}
 
     # ==========================================
     # 1. 获取数据逻辑
@@ -1403,6 +1435,8 @@ class MarketTool:
                     if (not all(math.isfinite(value) and value > 0 for value in (formatted_amount, formatted_price, original_cost))
                             or formatted_amount * formatted_price > original_cost + 1e-8):
                         raise ccxt.InvalidOrder('现货精度调整后金额超过申请预算或数量/价格无效，请按交易所精度重新提交')
+                    from backend.utils.spot_execution import validate_spot_buy_limits
+                    validate_spot_buy_limits(self.exchange, symbol, formatted_amount, formatted_price)
                     if order_params.get('client_order_id'):
                         params['clientOrderId'] = str(order_params['client_order_id'])
                     logger.info(f"🚀 [SPOT-LIMIT] 现货挂单: {side} {amount} @ {price}")

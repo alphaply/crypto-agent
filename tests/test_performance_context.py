@@ -70,15 +70,23 @@ def test_sentiment_partial_failure_preserves_other_sources():
     tool.exchange.fapiDataGetTopLongShortPositionRatio.side_effect = RuntimeError('offline')
     tool.exchange.fapiDataGetTopLongShortAccountRatio.return_value = []
     tool.exchange.fapiDataGetTakerlongshortRatio.return_value = [{'timestamp': now, 'buySellRatio': '0.8'}]
+    tool.exchange.fapiDataGetOpenInterestHist.return_value = [
+        {'timestamp': now - 14_400_000, 'sumOpenInterest': '100'},
+        {'timestamp': now - 3_600_000, 'sumOpenInterest': '125'},
+        {'timestamp': now, 'sumOpenInterest': '150'},
+    ]
     with patch('backend.utils.market_data.time.time', return_value=now / 1000):
         sentiment = tool._fetch_binance_specific_sentiment('BTC/USDT')
     assert sentiment['ls_accounts'] == 1.2
     assert sentiment['ls_ratio'] == 'N/A'
     assert sentiment['taker_buy_sell_ratio'] == .8
+    assert sentiment['oi_change']['1h_pct'] == 20.0
+    assert sentiment['oi_change']['4h_pct'] == 50.0
     text = format_market_data_to_text({'sentiment': sentiment})
     assert 'Taker buy/sell volume' in text
     assert 'fetch failed' in text
-    assert 'timestamp_ms' in text
+    assert 'OI Δ1h/4h: +20.00% / +50.00%' in text
+    assert 'timestamp_ms' not in text
 
 
 pytestmark = pytest.mark.usefixtures("pg")

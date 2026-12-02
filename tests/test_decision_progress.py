@@ -45,7 +45,8 @@ def test_retired_rules_hourly_and_mode_sections_removed_from_custom_template():
                 '## Renamed rules\n{trading_rules_text}\n## Custom\nkeep')
     result = decision_context.render_decision_prompt(template, decision_context.DecisionMemory('memory', 'recent', 'rules'), positions_text='position')
     assert all(value not in result for value in ('old rules', 'old hourly', 'exit_mode=', 'Renamed rules', '长期交易规则'))
-    assert all(value in result for value in ('position', 'keep', 'memory', 'recent'))
+    assert all(value in result for value in ('position', 'keep', 'memory'))
+    assert 'recent' not in result
 
 
 def test_stream_with_no_reasoning_still_publishes_model_and_tool_progress():
