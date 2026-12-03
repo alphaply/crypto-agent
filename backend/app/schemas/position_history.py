@@ -39,6 +39,9 @@ class PositionSummary(BaseModel):
     remaining_quantity: float | None
     realized_pnl_before_fees: float | None
     realized_net_pnl: float | None
+    avg_entry_price: float | None = None
+    avg_exit_price: float | None = None
+    remaining_cost: float | None = None
     currency: str
     fees_by_currency: dict[str, float]
     complete: bool
@@ -66,6 +69,9 @@ class PositionOverrideRequest(BaseModel):
     realized_pnl_before_fees: float | None = None
     fees_by_currency: dict[str, float] | None = None
     realized_net_pnl: float | None = None
+    avg_entry_price: float | None = None
+    avg_exit_price: float | None = None
+    remaining_cost: float | None = None
     currency: str | None = None
     note: str | None = None
 
@@ -82,6 +88,9 @@ class ManualPositionCreateRequest(BaseModel):
     realized_pnl_before_fees: float | None = None
     fees_by_currency: dict[str, float] = Field(default_factory=dict)
     realized_net_pnl: float | None = None
+    avg_entry_price: float | None = None
+    avg_exit_price: float | None = None
+    remaining_cost: float | None = None
     currency: str | None = None
     note: str | None = None
 

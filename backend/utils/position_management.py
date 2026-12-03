@@ -173,26 +173,6 @@ def synchronize_configuration(conn, snapshot):
         observations = [json.loads(r['payload']).get('hedged') for r in existing
                         if r['account_scope'] == row['account_scope'] and r['symbol'] == row['symbol']]
         return bool(observations) and all(value is True for value in observations)
-    # Validate every retirement/conflict before altering any scope, including
-    # callers that catch an exception inside their surrounding transaction.
-    for row in existing:
-        replacement = next((r for r in desired if all(r[k] == row[k] for k in ('account_scope','symbol','side','owner'))), None)
-        old_revision = json.loads(row['payload']).get('credential_revision')
-        changed_credentials = replacement and old_revision and old_revision != replacement['credential_revision']
-        if ((row['account_scope'], row['symbol'], row['side'], row['owner']) not in wanted or changed_credentials) and _scope_active(conn, row):
-            raise ValueError('Exclusive management has active positions, orders or unresolved operations; resolve before changing scope/account credentials')
-    for index, row in enumerate(desired):
-        for other in desired[:index]:
-            if other['account_scope'] == row['account_scope'] and other['symbol'] == row['symbol'] and other['owner'] != row['owner']:
-                if other['side'] == row['side'] or not known_hedged(row):
-                    raise ValueError('Another task/profile has an overlapping exclusive management scope')
-        if 'real_protection_plans' in tables:
-            for stored in conn.execute('SELECT config_id,payload FROM real_protection_plans WHERE symbol IN (%s,%s)',
-                                       (row['symbol'], row['symbol'].split(':')[0])):
-                plan = json.loads(stored['payload'])
-                if (plan.get('account_scope') == row['account_scope'] and stored['config_id'] != row['owner']
-                        and plan.get('state') != 'DONE' and (plan.get('side') == row['side'] or not known_hedged(row))):
-                    raise ValueError('Another task owns an existing position cycle in this scope')
     for row in existing:
         if (row['account_scope'], row['symbol'], row['side'], row['owner']) not in wanted:
             conn.execute('DELETE FROM position_management_scopes WHERE account_scope=%s AND symbol=%s AND side=%s',

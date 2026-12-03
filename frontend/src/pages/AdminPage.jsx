@@ -9,7 +9,6 @@ import { JEV_PROVIDER_PRESETS } from '../lib/scorerProvider';
 import PromptCodeEditor from '../components/PromptCodeEditor';
 import SpotSymbolPicker from '../components/SpotSymbolPicker';
 import MarketSymbolPicker from '../components/MarketSymbolPicker';
-import ManagementLifecyclePanel from '../components/ManagementLifecyclePanel';
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Alert,
@@ -62,6 +61,7 @@ import { EXIT_MODES, exitModeLabel, resolveExitMode } from '../lib/exitManagemen
 import { usePreferences } from '../app/usePreferences';
 const McpSettingsPanel = lazy(() => import('../components/McpSettingsPanel'));
 const NewsSettingsPanel = lazy(() => import('../components/NewsSettingsPanel'));
+const NotificationSettingsPanel = lazy(() => import('../components/NotificationSettingsPanel'));
 const DatabaseMaintenance = lazy(() => import('../components/DatabaseMaintenance'));
 const TradingRulesPanel = lazy(() => import('../components/TradingRulesPanel'));
 const AgentRunsPanel = lazy(() => import('../components/AgentRunsPanel'));
@@ -1622,6 +1622,20 @@ export default function AdminPage() {
                     </div>
                   ),
                 },
+                {
+                  key: 'notifications',
+                  label: locale === 'zh' ? '成交通知' : 'Notifications',
+                  children: (
+                    <Suspense fallback={<Spin />}>
+                      <NotificationSettingsPanel
+                        value={payload.globals.notifications}
+                        secrets={payload.globals.secrets}
+                        onChange={(value) => updateGlobal('notifications', value)}
+                        onSecretChange={updateGlobalSecret}
+                      />
+                    </Suspense>
+                  ),
+                },
               ]}
             />
           </Card>
@@ -2715,6 +2729,19 @@ export default function AdminPage() {
                             <label>Enabled</label>
                             <Switch checked={editingTask.enabled} onChange={(c) => updateEditingTask('enabled', c)} />
                           </div>
+                          <div className="form-field">
+                            <label>{locale === 'zh' ? '订单成交通知' : 'Fill notifications'}</label>
+                            <Select
+                              value={editingTask.notify_on_fill === true ? 'on' : editingTask.notify_on_fill === false ? 'off' : 'default'}
+                              onChange={(v) => updateEditingTask('notify_on_fill', v === 'on' ? true : v === 'off' ? false : null)}
+                              options={[
+                                { value: 'default', label: locale === 'zh' ? '跟随全局默认' : 'Follow global default' },
+                                { value: 'on', label: locale === 'zh' ? '始终开启' : 'Always enabled' },
+                                { value: 'off', label: locale === 'zh' ? '关闭通知' : 'Disabled' },
+                              ]}
+                              style={{ width: '100%' }}
+                            />
+                          </div>
                         </div>
                       </div>
 
@@ -2782,22 +2809,6 @@ export default function AdminPage() {
                               {' '}{locale === 'zh' ? '已有持仓、挂单或待核验操作时，需先处理完毕才能切换。' : 'Close positions and resolve outstanding orders before switching modes.'}
                             </Text>
                           </div>
-                        </div>
-                      )}
-
-                      {editingTaskId && (taskMode === 'REAL' || taskMode === 'SPOT_DCA') && (
-                        <div className="admin-form-section admin-form-section--highlight">
-                          <div className="admin-form-section__head">
-                            <div className="admin-form-section__title">
-                              <strong>{locale === 'zh' ? '持仓管理权与安全释放' : 'Managed Ownership & Safe Release'}</strong>
-                              <span>
-                                {locale === 'zh'
-                                  ? '更换交易标的、模式或交易所账户前，若下方存在已纳管范围，请先核验并释放管理权（需先平仓并撤掉相关挂单）。'
-                                  : 'Before shrinking symbols, switching modes, or changing exchange accounts, verify and release any active managed scopes below (close positions and cancel open orders first).'}
-                              </span>
-                            </div>
-                          </div>
-                          <ManagementLifecyclePanel configId={editingTaskId} />
                         </div>
                       )}
 

@@ -6,7 +6,6 @@ import { useLatestRequest } from '../hooks/useLatestRequest';
 import { usePreferences } from '../app/usePreferences';
 import McpSymbolPicker from './McpSymbolPicker';
 import PositionManagementFields from './PositionManagementFields';
-import ManagementLifecyclePanel from './ManagementLifecyclePanel';
 import { managementError } from '../lib/positionManagement';
 import McpConnectionSetup from './McpConnectionSetup';
 import McpToolCatalog from './McpToolCatalog';
@@ -135,7 +134,6 @@ export default function McpSettingsPanel({ profiles: exchangeProfiles = [], sect
       <div className="settings-stack">
         {(data.profiles || []).map((profile) => <Card key={profile.profile_id} size="small" title={<Space wrap><Text strong>{profile.name}</Text><Tag>{profile.market_type === 'spot' ? label('现货', 'Spot') : label('合约', 'Perpetual')}</Tag><Tag color={profile.enabled ? 'green' : 'default'}>{profile.enabled ? label('启用', 'Enabled') : label('暂停', 'Paused')}</Tag></Space>} extra={<Space><Button onClick={() => { setEditing(mcpProfileDraft(profile)); setNewProfile(false); }}>{label('编辑', 'Edit')}</Button><Popconfirm title={label('删除此连接配置？已有交易记录的配置只能停用。', 'Delete this profile? Profiles with trading history must be disabled instead.')} onConfirm={() => mutate(() => api.delete(`/mcp/profiles/${encodeURIComponent(profile.profile_id)}`))}><Button danger>{label('删除', 'Delete')}</Button></Popconfirm></Space>}>
           <Space direction="vertical"><Text>{profile.symbol_scope === 'all' ? label('不限制标的', 'All tradable symbols') : (profile.symbols || []).join(' · ')}</Text><Text type="secondary">{label('交易账户', 'Exchange account')}: {exchangeProfiles.find((item) => item.profile_id === profile.exchange_profile_id)?.name || profile.exchange_profile_id}</Text><Text type="secondary">{profile.market_type === 'swap' ? label(`MCP 杠杆上限 ${profile.max_leverage}× · 读取交易所实际杠杆后执行`, `MCP leverage cap ${profile.max_leverage}× · verified against exchange settings`) : label(`每次调用计价币额度 ${profile.spot_allowance} · 同次调用使用相同计价币`, `Allowance per call: ${profile.spot_allowance} in the call's quote currency · one quote currency per call`)}</Text></Space>
-          <ManagementLifecyclePanel configId={`mcp:${profile.profile_id}`} />
         </Card>)}
         {!data.profiles?.length && <Empty description={label('先创建交易账户，再建立 MCP 连接配置。', 'Create an exchange account, then add an MCP connection profile.')} />}
       </div>

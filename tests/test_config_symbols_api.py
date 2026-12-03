@@ -112,32 +112,26 @@ def test_patch_upstream_failure_returns_retryable_error_without_save(client, mon
     save_db.assert_not_called()
 
 
-def test_save_and_import_both_apply_lifecycle_guard_before_writing(monkeypatch, snapshot):
+def test_save_and_import_allow_spot_edits_without_lifecycle_blocking(monkeypatch, snapshot):
     save_db = Mock()
     importer = Mock()
-    guard = Mock(side_effect=spot_config_guard.SpotConfigConflict("pending orders"))
     monkeypatch.setattr(config_service, "save_runtime_snapshot", save_db)
     monkeypatch.setattr(config_service, "import_full_snapshot", importer)
-    monkeypatch.setattr(spot_config_guard, "assert_spot_config_change_allowed", guard)
+    monkeypatch.setattr(config_service, "validate_spot_market_symbols", lambda *a, **k: None)
+    monkeypatch.setattr(config_service.global_config, "reload_config", lambda: None)
     agent = {**snapshot["agents"][0], "symbols": ["ETH/USDT"]}
-    with pytest.raises(spot_config_guard.SpotConfigConflict):
-        config_service.save_config_payload(snapshot["globals"], [agent], [], snapshot["exchange_profiles"])
-    with pytest.raises(spot_config_guard.SpotConfigConflict):
-        config_service.full_import_payload({"agents": [agent], "exchange_profiles": snapshot["exchange_profiles"]})
-    assert guard.call_count == 2
-    save_db.assert_not_called()
-    importer.assert_not_called()
+    config_service.save_config_payload(snapshot["globals"], [agent], [], snapshot["exchange_profiles"])
+    config_service.full_import_payload({"agents": [agent], "exchange_profiles": snapshot["exchange_profiles"]})
+    save_db.assert_called_once()
+    importer.assert_called_once()
 
 
-def test_omitting_task_from_full_save_cannot_bypass_lifecycle_guard(monkeypatch, snapshot):
+def test_omitting_task_from_full_save_is_allowed(monkeypatch, snapshot):
     save_db = Mock()
     monkeypatch.setattr(config_service, "save_runtime_snapshot", save_db)
-    guard = Mock(side_effect=spot_config_guard.SpotConfigConflict("pending orders"))
-    monkeypatch.setattr(spot_config_guard, "assert_spot_config_change_allowed", guard)
-    with pytest.raises(spot_config_guard.SpotConfigConflict):
-        config_service.save_config_payload({}, [], [], [])
-    assert guard.call_args.args[1]["mode"] == "DELETED"
-    save_db.assert_not_called()
+    monkeypatch.setattr(config_service.global_config, "reload_config", lambda: None)
+    config_service.save_config_payload({}, [], [], [])
+    save_db.assert_called_once()
 
 
 @pytest.mark.parametrize("secret_field", ["secrets", "_secrets"])

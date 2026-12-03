@@ -43,6 +43,7 @@ class Config:
         self.polymarket = {}
         self.news = {}
         self.pricing_sync = {}
+        self.notifications = {}
         self.llm_providers = []
         self.exchange_profiles = []
         if not defer_load:
@@ -115,6 +116,7 @@ class Config:
         self.polymarket = snapshot.get("polymarket") or {}
         self.news = snapshot.get("news") or {}
         self.pricing_sync = snapshot.get("pricing_sync") or {}
+        self.notifications = snapshot.get("notifications") or {}
         self.llm_providers = snapshot.get("llm_providers") or []
         self.exchange_profiles = snapshot.get("exchange_profiles") or []
         self.leverage = int(snapshot.get("leverage", self.DEFAULT_LEVERAGE))

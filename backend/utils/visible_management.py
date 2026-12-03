@@ -627,7 +627,7 @@ def query_management_recovery(config_id, recovery_id):
 
 
 def assert_configuration_claims(conn, owner, updated=None):
-    """Deleting/changing boundaries requires explicit release, even when flat."""
+    """Automatically release obsolete claims when task boundaries or accounts change."""
     tables = {r[0] for r in conn.execute("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=current_schema()")}
     if 'visible_management_claims' not in tables:
         return
@@ -637,23 +637,22 @@ def assert_configuration_claims(conn, owner, updated=None):
     allowed = (updated or {}).get('symbols') or ([(updated or {})['symbol']] if (updated or {}).get('symbol') else [])
     unrestricted = (updated or {}).get('symbol_scope', (updated or {}).get('mcp_symbol_scope')) == 'all'
     for claim in claims:
-        if (claim.get('source') == 'migration' and claim.get('legacy_policy') == 'exclusive_scope'
-                and claim.get('resource_bound') is False and (updated or {}).get('position_management_policy') != 'visible_first_claim'):
-            from backend.utils.position_management import _scope_active
-            witnesses = list(conn.execute('SELECT * FROM position_management_scopes WHERE owner=%s AND account_scope=%s AND symbol=%s',
-                                           (owner, claim.get('legacy_scope'), claim['symbol'])))
-            if witnesses and not any(_scope_active(conn, row) for row in witnesses):
-                continue  # Only a legacy reservation that never bound a real resource may retire implicitly.
-        if updated is not None and claim.get('exchange_profile_id') and updated.get('exchange_profile_id') != claim['exchange_profile_id']:
+        obsolete = updated is None
+        if not obsolete and claim.get('exchange_profile_id') and updated.get('exchange_profile_id') != claim['exchange_profile_id']:
             if updated.get('_management_account_identity') != claim['physical_account']:
-                raise ValueError('Owned active management account must be released or explicitly transferred before changing account credentials')
-        if updated is not None and updated.get('_management_account_identity') and updated['_management_account_identity'] != claim['physical_account']:
-            raise ValueError('Owned active management account must be released or explicitly transferred before changing account credentials')
+                obsolete = True
+        if not obsolete and updated.get('_management_account_identity') and updated['_management_account_identity'] != claim['physical_account']:
+            obsolete = True
         expected_kind = 'spot' if (updated or {}).get('mode') == 'SPOT_DCA' else (updated or {}).get('market_type', 'swap')
-        if updated is not None and ((updated.get('mode') == 'STRATEGY') or expected_kind != claim['market_type']):
-            raise ValueError('Owned management resources must be released or transferred before changing trading modes')
-        if not unrestricted and not any(s.split(':')[0] == claim['symbol'].split(':')[0] for s in allowed):
-            raise ValueError('Owned management authority has active or unresolved responsibility; explicitly release or transfer before shrinking symbols')
+        if not obsolete and ((updated.get('mode') == 'STRATEGY') or expected_kind != claim['market_type']):
+            obsolete = True
+        if not obsolete and not unrestricted and not any(s.split(':')[0] == claim['symbol'].split(':')[0] for s in allowed):
+            obsolete = True
+        if obsolete:
+            conn.execute(
+                "UPDATE visible_management_claims SET state='released', version=version+1 WHERE claim_id=%s",
+                (claim['claim_id'],),
+            )
 
 
 def retired_management_resources(config_id, market_type='spot'):

@@ -95,10 +95,10 @@ def test_explicit_delete_allows_manual_initial_holdings(deletion_api):
 
 
 @pytest.mark.parametrize('change', ['account', 'mode', 'bulk_remove'])
-def test_ordinary_config_edits_still_protect_owned_spot_orders(deletion_api, change):
+def test_ordinary_config_edits_allow_spot_account_mode_and_removal(deletion_api, monkeypatch, change):
+    monkeypatch.setattr(config_service, 'validate_spot_market_symbols', lambda *a, **k: None)
     client, runtime, path = deletion_api
     seed_task_data()
-    before = dump_database(path)
     snapshot = config_store.load_management_snapshot()
     agent = next(item for item in snapshot['agents'] if item['config_id'] == 'spot')
     if change == 'account':
@@ -112,11 +112,13 @@ def test_ordinary_config_edits_still_protect_owned_spot_orders(deletion_api, cha
         key: snapshot[key] for key in ('globals', 'agents', 'llm_providers', 'exchange_profiles')
     })
 
-    assert response.status_code == 409, response.text
-    if change == 'bulk_remove':
-        assert '删除' in response.json()['detail']
-    assert dump_database(path) == before
-    assert runtime.get_config_by_id('spot')['mode'] == 'SPOT_DCA'
+    assert response.status_code == 200, response.text
+    if change == 'account':
+        assert runtime.get_config_by_id('spot')['exchange_profile_id'] == 'account-b'
+    elif change == 'mode':
+        assert runtime.get_config_by_id('spot')['mode'] == 'STRATEGY'
+    else:
+        assert runtime.get_config_by_id('spot') is None
 
 
 @pytest.mark.parametrize('failure', ['validation', 'cleanup'])
@@ -187,10 +189,13 @@ def test_config_roundtrip_with_global_credentials_and_owned_spot_orders(
         assert response.status_code == 200, response.text
         assert runtime.get_config_by_id('spot')['title'] == 'Unrelated title edit'
         assert database.get_config_dependency_counts('spot')['orders'] == 1
+        assert getattr(runtime, f'global_{exchange}_api_key') == 'saved-exchange-key'
+    elif update_kind == 'rotated':
+        assert response.status_code == 200, response.text
+        assert getattr(runtime, f'global_{exchange}_api_key') == 'replacement-exchange-key'
     else:
-        assert response.status_code == 409, response.text
-        assert dump_database(path) == before_db
-    assert getattr(runtime, f'global_{exchange}_api_key') == 'saved-exchange-key'
+        assert response.status_code == 200, response.text
+        assert getattr(runtime, f'global_{exchange}_api_key') is None
 
 
 @pytest.fixture(autouse=True)

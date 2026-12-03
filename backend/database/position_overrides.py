@@ -52,7 +52,8 @@ def list_position_overrides(config_id: str, *, conn=None) -> dict[str, dict]:
             '''SELECT config_id, position_id, override_type, symbol, side, status,
                       opened_at, closed_at, entered_quantity, remaining_quantity,
                       realized_pnl_before_fees, fees_by_currency_json,
-                      realized_net_pnl, currency, note, updated_at
+                      realized_net_pnl, avg_entry_price, avg_exit_price, remaining_cost,
+                      currency, note, updated_at
                FROM position_history_overrides
                WHERE config_id = %s
                ORDER BY updated_at DESC, storage_id DESC''',
@@ -70,7 +71,8 @@ def get_position_override(config_id: str, position_id: str, *, conn=None) -> dic
             '''SELECT config_id, position_id, override_type, symbol, side, status,
                       opened_at, closed_at, entered_quantity, remaining_quantity,
                       realized_pnl_before_fees, fees_by_currency_json,
-                      realized_net_pnl, currency, note, updated_at
+                      realized_net_pnl, avg_entry_price, avg_exit_price, remaining_cost,
+                      currency, note, updated_at
                FROM position_history_overrides
                WHERE config_id = %s AND position_id = %s''',
             (config_id, position_id),
@@ -100,6 +102,9 @@ def upsert_position_override(config_id: str, position_id: str, payload: dict) ->
         'realized_pnl_before_fees': _clean_number(payload.get('realized_pnl_before_fees')),
         'fees_by_currency_json': fees_json,
         'realized_net_pnl': _clean_number(payload.get('realized_net_pnl')),
+        'avg_entry_price': _clean_number(payload.get('avg_entry_price')),
+        'avg_exit_price': _clean_number(payload.get('avg_exit_price')),
+        'remaining_cost': _clean_number(payload.get('remaining_cost')),
         'currency': payload.get('currency'),
         'note': payload.get('note'),
         'updated_at': now_iso,
@@ -110,8 +115,9 @@ def upsert_position_override(config_id: str, position_id: str, payload: dict) ->
                    config_id, position_id, override_type, symbol, side, status,
                    opened_at, closed_at, entered_quantity, remaining_quantity,
                    realized_pnl_before_fees, fees_by_currency_json,
-                   realized_net_pnl, currency, note, updated_at
-               ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   realized_net_pnl, avg_entry_price, avg_exit_price, remaining_cost,
+                   currency, note, updated_at
+               ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (config_id, position_id) DO UPDATE SET
                    override_type = excluded.override_type,
                    symbol = excluded.symbol,
@@ -124,6 +130,9 @@ def upsert_position_override(config_id: str, position_id: str, payload: dict) ->
                    realized_pnl_before_fees = excluded.realized_pnl_before_fees,
                    fees_by_currency_json = excluded.fees_by_currency_json,
                    realized_net_pnl = excluded.realized_net_pnl,
+                   avg_entry_price = excluded.avg_entry_price,
+                   avg_exit_price = excluded.avg_exit_price,
+                   remaining_cost = excluded.remaining_cost,
                    currency = excluded.currency,
                    note = excluded.note,
                    updated_at = excluded.updated_at''',
@@ -141,6 +150,9 @@ def upsert_position_override(config_id: str, position_id: str, payload: dict) ->
                 record['realized_pnl_before_fees'],
                 record['fees_by_currency_json'],
                 record['realized_net_pnl'],
+                record['avg_entry_price'],
+                record['avg_exit_price'],
+                record['remaining_cost'],
                 record['currency'],
                 record['note'],
                 record['updated_at'],

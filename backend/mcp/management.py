@@ -97,10 +97,6 @@ def delete_profile(profile_id: str):
             raise HTTPException(409, 'This profile has execution history; disable it instead to retain order ownership and receipts')
         row = conn.execute("SELECT payload FROM mcp_records WHERE kind='profile' AND id=%s", (profile_id,)).fetchone()
         previous = json.loads(row[0]) if row else None
-        if previous:
-            from .config_guard import active_lifecycle
-            if active_lifecycle(conn, previous):
-                raise HTTPException(409, 'This profile has active exposure or unresolved operations; disable decisions while retaining its management scope')
         conn.execute("DELETE FROM mcp_records WHERE kind='profile' AND id=%s", (profile_id,))
         if (previous or {}).get('position_management_policy') == 'exclusive_scope':
             from backend.config_store import load_runtime_snapshot

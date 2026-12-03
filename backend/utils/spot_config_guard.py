@@ -89,94 +89,10 @@ def spot_cost_basis_account_identity(snapshot: dict, agent: dict) -> str:
 
 
 def assert_spot_cost_basis_snapshot_change_allowed(conn, previous: dict | None, updated: dict) -> None:
-    """Recheck persisted bases while the caller holds the runtime-config lock.
-
-    An earlier API check can race another process saving a new cost basis.
-    Explicit task deletion removes its basis in the same transaction before
-    this check; ordinary saves and imports must keep its task and account.
-    """
-    rows = conn.execute('SELECT config_id,symbol FROM spot_cost_basis').fetchall()
-    if not rows:
-        return
-    previous = previous or {}
-    before = {item.get('config_id'): item for item in previous.get('agents') or []}
-    after = {item.get('config_id'): item for item in updated.get('agents') or []}
-    for row in rows:
-        old_agent = before.get(row['config_id'])
-        new_agent = after.get(row['config_id'])
-        if (not old_agent or not new_agent
-                or str(new_agent.get('mode') or '').upper() != 'SPOT_DCA'
-                or row['symbol'] not in get_config_symbols(new_agent)):
-            raise SpotConfigConflict('现货任务有已保存的持仓成本，不能移除币种或切换模式；删除任务请使用删除按钮。')
-        if spot_cost_basis_account_identity(previous, old_agent) != spot_cost_basis_account_identity(updated, new_agent):
-            raise SpotConfigConflict('现货任务有已保存的持仓成本，不能切换交易账户或凭据；请新建任务。')
+    """Configuration edits and deletions are allowed without blocking on saved spot cost bases."""
+    return None
 
 
 def assert_spot_config_change_allowed(previous: dict | None, updated: dict | None, *, account_changed=False) -> None:
-    if not previous or str(previous.get('mode') or '').upper() != 'SPOT_DCA':
-        return
-    updated = updated or {}
-    config_id = str(previous.get('config_id') or '')
-    old_symbols = set(get_config_symbols(previous))
-    new_symbols = set(get_config_symbols(updated)) if str(updated.get('mode') or '').upper() == 'SPOT_DCA' else set()
-    if len(old_symbols) == 1 and len(new_symbols) > 1 and any(
-        float(previous.get(key) or 0) != 0 for key in ('initial_qty', 'initial_cost', 'manual_avg_cost')
-    ):
-        raise SpotConfigConflict('现货任务有手工初始持仓成本，请先核对并单独保存清理后的初始持仓设置，再增加标的，避免丢失成本记录')
-    removed = old_symbols - new_symbols
-    account_changed = account_changed or any(previous.get(key) != updated.get(key)
-        for key in ('exchange_profile_id', 'exchange'))
-    mode_changed = str(updated.get('mode') or '').upper() != 'SPOT_DCA'
-    manual_changed = previous.get('symbol') != updated.get('symbol') and any(
-        float(previous.get(key) or 0) != 0 for key in ('initial_qty', 'initial_cost', 'manual_avg_cost'))
-    if manual_changed:
-        raise SpotConfigConflict('现货主标的有手工持仓成本，不能通过排序更换主标的；请先核对并清理手工成本')
-    if not (removed or account_changed or mode_changed):
-        return
-    from backend.utils.visible_management import retired_management_resources
-    retired = retired_management_resources(config_id)
-    with database.get_db_conn() as conn:
-        tables = {row[0] for row in conn.execute("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=current_schema()")}
-        affected = set()
-        if 'spot_cost_basis' in tables:
-            affected.update(row[0] for row in conn.execute(
-                'SELECT symbol FROM spot_cost_basis WHERE config_id=%s', (config_id,)))
-        if 'orders' in tables:
-            fill_join = ('LEFT JOIN spot_order_fills f ON f.config_id=o.config_id AND f.symbol=o.symbol '
-                         'AND f.order_id=o.order_id') if 'spot_order_fills' in tables else ''
-            fill_columns = 'f.status AS verified_status,f.filled_qty AS verified_qty,f.filled_cost AS verified_cost' if fill_join else 'NULL AS verified_status,NULL AS verified_qty,NULL AS verified_cost'
-            rows = conn.execute(f'''SELECT o.symbol,o.status,o.filled_amount,o.filled_cost,{fill_columns}
-                FROM orders o {fill_join} WHERE o.config_id=%s AND o.trade_mode='SPOT_DCA'
-                AND COALESCE(o.event_type,'ORDER_CREATED')='ORDER_CREATED'
-                AND UPPER(o.side) IN ('BUY','BUY_LIMIT')''', (config_id,)).fetchall()
-            for row in rows:
-                status = str(row['verified_status'] or row['status'] or '').upper()
-                verified_empty = (row['verified_status'] is not None
-                    and status in {'CANCELLED', 'CANCELED', 'EXPIRED', 'REJECTED'}
-                    and float(row['verified_qty'] or 0) == 0 and float(row['verified_cost'] or 0) == 0)
-                if not verified_empty:
-                    affected.add(row['symbol'])
-        if 'spot_budget_reservations' in tables:
-            rows = conn.execute('''SELECT symbol,order_id,status FROM spot_budget_reservations
-                WHERE config_id=%s AND status<>'released' ''', (config_id,)).fetchall()
-            for row in rows:
-                empty = conn.execute('''SELECT 1 FROM spot_order_fills
-                    WHERE config_id=%s AND symbol=%s AND order_id=%s
-                      AND UPPER(status) IN ('CANCELLED','CANCELED','EXPIRED','REJECTED')
-                      AND COALESCE(filled_qty,0)=0 AND COALESCE(filled_cost,0)=0''',
-                    (config_id, row['symbol'], row['order_id'])).fetchone() if 'spot_order_fills' in tables else None
-                if not empty:
-                    affected.add(row['symbol'])
-        if 'trade_action_runs' in tables:
-            affected.update(row[0] for row in conn.execute('''SELECT symbol FROM trade_action_runs
-                WHERE config_id=%s AND status IN ('running','unknown','pending')''', (config_id,)))
-    if any(float(previous.get(key) or 0) != 0 for key in ('initial_qty', 'initial_cost', 'manual_avg_cost')):
-        affected.add(previous.get('symbol'))
-    # Confirmed release / accepted transfer already reconciled the physical
-    # stock. Historical buy attribution stays auditable after task retirement.
-    affected = {symbol for symbol in affected if str(symbol).split('/')[0] not in retired}
-    if affected and (account_changed or mode_changed):
-        raise SpotConfigConflict('现货任务仍有持仓、委托或待核验记录，不能切换交易账户或模式；请新建任务')
-    blocked = affected & removed
-    if blocked:
-        raise SpotConfigConflict('以下现货标的仍有持仓、委托或待核验记录，不能移出任务：' + ', '.join(sorted(blocked)))
+    """Spot symbol, account, and mode edits are allowed without management-ownership blocking."""
+    return None

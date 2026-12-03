@@ -250,7 +250,8 @@ def _apply_edit_override(pos: dict, override: dict, end_ms: int) -> dict:
     for field in ('symbol', 'side', 'status', 'opened_at', 'closed_at', 'currency'):
         if override.get(field) is not None:
             updated[field] = override[field]
-    for field in ('entered_quantity', 'remaining_quantity', 'realized_pnl_before_fees'):
+    for field in ('entered_quantity', 'remaining_quantity', 'realized_pnl_before_fees',
+                  'avg_entry_price', 'avg_exit_price', 'remaining_cost'):
         if override.get(field) is not None:
             updated[field] = override[field]
     if override.get('fees_by_currency') is not None:
@@ -309,7 +310,7 @@ def _build_manual_position(config_id: str, mode: str, symbols: list[str], overri
         trade_id=None,
         order_id=None,
         quantity=entered_quantity,
-        price=None,
+        price=override.get('avg_entry_price'),
         quantity_before=0.0,
         quantity_after=remaining_quantity,
         realized_pnl_before_fees=gross,
@@ -336,6 +337,9 @@ def _build_manual_position(config_id: str, mode: str, symbols: list[str], overri
         remaining_quantity=remaining_quantity,
         realized_pnl_before_fees=gross,
         realized_net_pnl=net,
+        avg_entry_price=override.get('avg_entry_price'),
+        avg_exit_price=override.get('avg_exit_price'),
+        remaining_cost=override.get('remaining_cost'),
         currency=currency,
         fees_by_currency=fees,
         complete=status != 'unconfirmed',
@@ -449,7 +453,7 @@ def _validate_override_fields(payload: dict) -> dict:
     cleaned['closed_at'] = _normalize_iso_timestamp(payload.get('closed_at'))
     if cleaned['opened_at'] and cleaned['closed_at'] and timestamp(cleaned['closed_at']) < timestamp(cleaned['opened_at']):
         raise ValueError('Closed time must not be earlier than opened time')
-    for field in ('entered_quantity', 'remaining_quantity'):
+    for field in ('entered_quantity', 'remaining_quantity', 'avg_entry_price', 'avg_exit_price', 'remaining_cost'):
         val = cleaned.get(field)
         if val is not None and (numeric(val) is None or numeric(val) < 0):
             raise ValueError(f'{field} must be a non-negative finite number')

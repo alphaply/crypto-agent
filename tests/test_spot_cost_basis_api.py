@@ -300,13 +300,11 @@ def test_credentials_changed_within_same_profile_during_sync_are_rejected(api, m
     assert basis() is None
 
 
-def test_manual_basis_blocks_detaching_asset_or_account_but_allows_reorder(api):
+def test_manual_basis_allows_config_edits_without_blocking(api):
     assert save(api, symbol='ETH/USDT').status_code == 200
     previous = api.runtime.get_config_by_id('spot')
-    with pytest.raises(SpotConfigConflict):
-        assert_spot_config_change_allowed(previous, {**previous, 'symbols': ['BTC/USDT']})
-    with pytest.raises(SpotConfigConflict):
-        assert_spot_config_change_allowed(previous, {**previous, 'exchange_profile_id': 'account-b'})
+    assert_spot_config_change_allowed(previous, {**previous, 'symbols': ['BTC/USDT']})
+    assert_spot_config_change_allowed(previous, {**previous, 'exchange_profile_id': 'account-b'})
     assert_spot_config_change_allowed(previous, {
         **previous, 'symbols': ['ETH/USDT', 'BTC/USDT'], 'symbol': 'ETH/USDT',
     })

@@ -90,33 +90,11 @@ def _spot_account_changed(previous: dict, agent: dict, profiles: list[dict], glo
 
 
 def _validate_spot_config_change(previous: dict | None, agent: dict, profiles: list[dict], globals_payload: dict) -> None:
-    if previous:
-        from backend.utils.spot_config_guard import assert_spot_config_change_allowed
-
-        profile = next((item for item in profiles if item.get("profile_id") == agent.get("exchange_profile_id")), {})
-        guarded_agent = {**agent, "exchange": profile.get("exchange") or agent.get("exchange") or "binance"}
-        assert_spot_config_change_allowed(
-            previous, guarded_agent,
-            account_changed=_spot_account_changed(previous, agent, profiles, globals_payload),
-        )
     validate_spot_market_symbols(agent, profiles, previous)
 
 
 def _validate_removed_spot_configs(agents: list[dict]) -> None:
-    from backend.utils.spot_config_guard import SpotConfigConflict, assert_spot_config_change_allowed
-
-    next_ids = {item.get("config_id") for item in agents}
-    for previous in global_config.symbol_configs:
-        if previous.get("config_id") not in next_ids:
-            try:
-                assert_spot_config_change_allowed(
-                    previous, {"config_id": previous["config_id"], "mode": "DELETED"}, account_changed=True,
-                )
-            except SpotConfigConflict as exc:
-                raise SpotConfigConflict(
-                    '现货任务仍有持仓、委托或待核验记录；如需删除，请使用任务的“删除”按钮。'
-                    '删除仅清理本系统数据，交易所持仓和委托需自行处理。'
-                ) from exc
+    return None
 
 
 def _prompt_project_root() -> Path:

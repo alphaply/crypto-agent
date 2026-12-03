@@ -17,6 +17,7 @@ class TradeHistoryStore:
         if not trades:
             return
         from backend.database import TZ_CN
+        pending_notifications = []
         with self._conn_factory() as conn:
             ensure_scoped_trade_ids(conn)
             cursor = conn.cursor()
@@ -51,6 +52,7 @@ class TradeHistoryStore:
                         conn.execute('RELEASE SAVEPOINT trade_row')
                         continue
 
+                    order_id = str(trade.get("order", trade.get("order_id", "")))
                     cursor.execute(
                         """INSERT INTO trade_history
                         (trade_id, order_id, config_id, timestamp, symbol, side, price, amount, cost, fee, fee_currency, realized_pnl)
@@ -58,7 +60,7 @@ class TradeHistoryStore:
                         ON CONFLICT(symbol, trade_id, (COALESCE(config_id, ''))) DO NOTHING""",
                         (
                             str(trade["id"]),
-                            str(trade.get("order", trade.get("order_id", ""))),
+                            order_id,
                             owner,
                             datetime.fromtimestamp(trade["timestamp"] / 1000, TZ_CN).strftime("%Y-%m-%d %H:%M:%S"),
                             trade["symbol"],
@@ -71,6 +73,26 @@ class TradeHistoryStore:
                             float(pnl),
                         ),
                     )
+                    inserted = cursor.rowcount > 0
+                    if inserted and owner:
+                        reason_row = cursor.execute(
+                            "SELECT reason FROM orders WHERE config_id=%s AND order_id=%s AND COALESCE(event_type,'ORDER_CREATED')='ORDER_CREATED' ORDER BY id ASC LIMIT 1",
+                            (owner, order_id),
+                        ).fetchone() if order_id else None
+                        pending_notifications.append({
+                            "owner": owner,
+                            "trade_id": str(trade["id"]),
+                            "order_id": order_id,
+                            "symbol": trade["symbol"],
+                            "side": str(trade["side"]).lower(),
+                            "price": float(trade["price"]),
+                            "amount": float(trade["amount"]),
+                            "cost": float(trade["cost"]),
+                            "fee_cost": fee_cost,
+                            "fee_currency": fee_currency,
+                            "timestamp_ms": int(trade["timestamp"]),
+                            "reason": str(reason_row[0] or "") if reason_row else "",
+                        })
                     conn.execute('RELEASE SAVEPOINT trade_row')
                 except storage.Error:
                     conn.execute('ROLLBACK TO SAVEPOINT trade_row')
@@ -80,6 +102,35 @@ class TradeHistoryStore:
                     conn.execute('RELEASE SAVEPOINT trade_row')
                     self._logger.error(f"Save trade error: {exc}")
             conn.commit()
+
+        if pending_notifications:
+            try:
+                from backend.config import config as global_config
+                from backend.utils.notifications import OrderFillEvent, dispatch_order_fill_notification
+
+                for item in pending_notifications:
+                    cfg = global_config.get_config_by_id(item["owner"])
+                    if not cfg or str(cfg.get("mode") or "").upper() != "SPOT_DCA":
+                        continue
+                    fee_text = f"{item['fee_cost']:.6g} {item['fee_currency']}" if item["fee_currency"] else ""
+                    dispatch_order_fill_notification(OrderFillEvent(
+                        delivery_key=f"fill:SPOT_DCA:{item['owner']}:{item['symbol']}:{item['trade_id']}",
+                        config_id=item["owner"],
+                        mode="SPOT_DCA",
+                        symbol=item["symbol"],
+                        action="buy" if item["side"] == "buy" else "sell",
+                        price=item["price"],
+                        quantity=item["amount"],
+                        notional=item["cost"],
+                        fee_text=fee_text,
+                        realized_pnl=None,
+                        timestamp_ms=item["timestamp_ms"],
+                        order_id=item["order_id"],
+                        trade_id=item["trade_id"],
+                        reason=item["reason"],
+                    ))
+            except Exception as exc:
+                self._logger.warning(f"Spot fill notification hook error: {exc}")
 
     def list_trades(self, symbol, limit=50):
         with self._conn_factory() as conn:

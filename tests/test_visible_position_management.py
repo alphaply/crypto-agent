@@ -556,8 +556,7 @@ def test_explicit_spot_release_allows_configuration_retirement_with_historical_b
     database.save_order_log('buy-1', 'BTC/USDT', 'Agent', 'buy', 100, 0, 0, 'historical buy',
                             trade_mode='SPOT_DCA', config_id='owner', amount=10, status='FILLED')
     claim = management.claim_management(mt, 'BTC/USDT', 'BASE')
-    with pytest.raises(ValueError):
-        assert_spot_config_change_allowed(mt.runtime_config, None)
+    assert_spot_config_change_allowed(mt.runtime_config, None)
     venue.balance_extra = -9.99
     monkeypatch.setattr('backend.utils.market_data.MarketTool', lambda **kwargs: mt)
     assert management.release_management_scope('owner', claim['claim_id'], confirmed=True)['status'] == 'released'

@@ -41,7 +41,8 @@ def new_position(config_id, mode, scope, event):
                 mode=mode, symbol=event['symbol'], side=event['side'], status='open',
                 opened_at=None, closed_at=None, last_event_at=None, holding_seconds=None,
                 entered_quantity=0.0, remaining_quantity=0.0, realized_pnl_before_fees=0.0,
-                realized_net_pnl=0.0, fees_by_currency={}, currency=event['symbol'].split(':')[-1]
+                realized_net_pnl=0.0, avg_entry_price=None, avg_exit_price=None,
+                remaining_cost=None, fees_by_currency={}, currency=event['symbol'].split(':')[-1]
                 if ':' in event['symbol'] else event['symbol'].split('/')[-1],
                 complete=True, issues=[], manual_override=False, manual_note=None,
                 override_type=None, unattributed_trade_ids=[], events=[])
@@ -72,7 +73,10 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
             row = new_position(config_id, mode, scope, event)
             row.update(_cost=0.0, _deferred_fee=0.0, _basis_known=True, _fees_known=True,
                        _gross=0.0, _net=0.0, _gross_known=True, _net_known=True,
-                       _quantity_known=True, _unattributed_trade_ids=set())
+                       _quantity_known=True, _unattributed_trade_ids=set(),
+                       _entry_qty=0.0, _entry_notional=0.0, _entry_price_known=True,
+                       _exit_qty=0.0, _exit_notional=0.0, _exit_price_known=True,
+                       _calib_avg_cost=None)
             positions.append(row)
             if not isolated:
                 active[key] = row
@@ -99,6 +103,10 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
             row['_quantity_known'] = amount is not None
             row['_fees_known'] = row['_basis_known']
             row['_deferred_fee'] = 0.0
+            if amount and amount > 0 and numeric(event.get('cost')) is not None:
+                row['_calib_avg_cost'] = numeric(event.get('cost')) / amount
+            elif price is not None and price > 0:
+                row['_calib_avg_cost'] = price
             issues.append('cost_calibration')
             if not row['events']:
                 issues.append('missing_entry_history')
@@ -113,17 +121,30 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
             row['_net_known'] = row['_gross_known'] = row['_quantity_known'] = False
         else:
             first = not row['events']
+            event_cost = numeric(event.get('cost')) if mode == 'SPOT_DCA' else None
+            notional = event_cost if event_cost is not None else (amount * price if price is not None else None)
             if kind == 'entry':
                 row['entered_quantity'] += amount
+                if notional is not None:
+                    row['_entry_qty'] += amount
+                    row['_entry_notional'] += notional
+                else:
+                    row['_entry_price_known'] = False
                 event['kind'] = 'entry' if first or before == 0 else 'add'
                 if first and not isolated:
                     row['opened_at'] = iso_time(when)
-            elif first:
-                issues.append('missing_entry_history')
-                row['_quantity_known'] = row['_basis_known'] = False
-                row['_net_known'] = False
-                if mode == 'SPOT_DCA':
-                    row['_gross_known'] = False
+            else:
+                if notional is not None:
+                    row['_exit_qty'] += amount
+                    row['_exit_notional'] += notional
+                else:
+                    row['_exit_price_known'] = False
+                if first:
+                    issues.append('missing_entry_history')
+                    row['_quantity_known'] = row['_basis_known'] = False
+                    row['_net_known'] = False
+                    if mode == 'SPOT_DCA':
+                        row['_gross_known'] = False
             if not fee_known:
                 issues.append('incomplete_fees')
             if mode == 'SPOT_DCA':
@@ -230,6 +251,30 @@ def build_positions(config_id: str, mode: str, scope: str, events: list[dict], *
                     event['issues'] = sorted(set(event['issues']) | {'missing_execution_time'})
         row['realized_pnl_before_fees'] = row['_gross'] if row['_gross_known'] else None
         row['realized_net_pnl'] = row['_net'] if row['_net_known'] else None
+        if mode == 'SPOT_DCA':
+            row['remaining_cost'] = (
+                max(float(row['_cost']), 0.0)
+                if row['_basis_known'] and row['_cost'] is not None and row['remaining_quantity'] is not None
+                else None
+            )
+            if (
+                row['status'] == 'open'
+                and row['_basis_known']
+                and row['remaining_quantity'] is not None
+                and row['remaining_quantity'] > 1e-12
+                and row['_cost'] is not None
+            ):
+                row['avg_entry_price'] = max(float(row['_cost']), 0.0) / row['remaining_quantity']
+            elif row['_entry_qty'] > 1e-12 and row['_entry_price_known']:
+                row['avg_entry_price'] = row['_entry_notional'] / row['_entry_qty']
+            elif row['_calib_avg_cost'] is not None:
+                row['avg_entry_price'] = row['_calib_avg_cost']
+        else:
+            row['remaining_cost'] = None
+            if row['_entry_qty'] > 1e-12 and row['_entry_price_known']:
+                row['avg_entry_price'] = row['_entry_notional'] / row['_entry_qty']
+        if row['_exit_qty'] > 1e-12 and row['_exit_price_known']:
+            row['avg_exit_price'] = row['_exit_notional'] / row['_exit_qty']
         if 'missing_entry_history' in row['issues'] or 'unknown_execution' in row['issues']:
             row['entered_quantity'] = None
         row['unattributed_trade_ids'] = sorted(row['_unattributed_trade_ids'])

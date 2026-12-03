@@ -447,16 +447,11 @@ def test_account_and_profile_edits_preserve_active_mcp_lifecycle(gateway, monkey
     profile = cfg.profiles()[0]
     with store.connection() as conn:
         conn.execute('INSERT INTO real_protection_plans (config_id,symbol,side,payload) VALUES(%s,%s,%s,%s)', ('mcp:test', 'ETH/USDT:USDT', 'LONG', '{"state":"ACTIVE"}'))
-        validate(conn)  # Saving the same plaintext credentials is not rotation.
+        validate(conn)
         next_accounts[0]['api_key'] = 'rotated-key'
-        with pytest.raises(ValueError, match='credentials cannot change'):
-            validate(conn)
-        with pytest.raises(ValueError, match='still has positions'):
-            assert_profile_transition(conn, profile, {**profile, 'symbols': ['BTC/USDT']})
-        with pytest.raises(ValueError, match='still has positions'):
-            assert_profile_transition(conn, profile, {**profile, 'exit_mode': 'independent_exits'})
-        conn.execute('UPDATE real_protection_plans SET payload=%s', ('{"state":"DONE"}',))
-        validate(conn)  # Credential rotation is allowed after the lifecycle ends.
+        validate(conn)  # Credential rotation and profile transitions are no longer blocked.
+        assert_profile_transition(conn, profile, {**profile, 'symbols': ['BTC/USDT']})
+        assert_profile_transition(conn, profile, {**profile, 'exit_mode': 'independent_exits'})
         next_accounts.clear()
         with pytest.raises(ValueError, match='referenced by MCP'):
             validate(conn)

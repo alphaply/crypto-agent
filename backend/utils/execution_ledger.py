@@ -473,6 +473,7 @@ class ExecutionLedger:
             from backend.utils.execution_plan_index import index_status
             self.index_state = index_status(self)
         owners = set()
+        pending_notifications = []
         with get_db_conn() as conn:
             lock_scope(conn, 'execution-source', self.scope, self.symbol)
             for trade in trades:
@@ -491,7 +492,7 @@ class ExecutionLedger:
                 if previous:
                     old = json.loads(previous['payload'])
                     payload = {k: value if value is not None else old.get(k) for k, value in payload.items()}
-                owner = conn.execute('SELECT config_id FROM execution_order_links WHERE account_scope=%s AND symbol=%s AND order_id=%s',
+                owner = conn.execute('SELECT config_id, role, payload FROM execution_order_links WHERE account_scope=%s AND symbol=%s AND order_id=%s',
                                      (self.scope, self.symbol, order_id)).fetchone()
                 if not (self.index_state.get('complete') or self.index_state.get('ownership_ready')):
                     # Raw fills remain durable, but a partially published
@@ -502,7 +503,50 @@ class ExecutionLedger:
                 conn.execute('INSERT INTO execution_fills(account_scope,symbol,trade_id,order_id,config_id,timestamp_ms,payload) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(account_scope,symbol,trade_id) DO UPDATE SET config_id=COALESCE(excluded.config_id,execution_fills.config_id),payload=excluded.payload',
                              (self.scope, self.symbol, str(trade['id']), order_id, owner['config_id'] if owner else None,
                               int(trade['timestamp']), json.dumps(payload, default=str)))
+                if previous is None and owner is not None:
+                    try:
+                        from backend.utils.fill_classification import classify_fill
+                        from backend.utils.notifications import OrderFillEvent
+                        link_meta = json.loads(owner['payload'] or '{}') if owner['payload'] else {}
+                        role, pos_side = classify_fill(payload, link_meta, owner['role'])
+                        if role == 'entry' and pos_side == 'LONG':
+                            action = 'open_long'
+                        elif role == 'entry' and pos_side == 'SHORT':
+                            action = 'open_short'
+                        elif role and pos_side == 'LONG':
+                            action = 'close_long'
+                        elif role and pos_side == 'SHORT':
+                            action = 'close_short'
+                        else:
+                            action = 'fill'
+                        fee_items = payload.get('fees') or ([payload['fee']] if payload.get('fee') else [])
+                        fee_parts = []
+                        for f in fee_items:
+                            if isinstance(f, dict) and f.get('cost') is not None and f.get('currency'):
+                                fee_parts.append(f"{float(f['cost']):.6g} {f['currency']}")
+                        pending_notifications.append(OrderFillEvent(
+                            delivery_key=f"fill:REAL:{owner['config_id']}:{self.symbol}:{trade['id']}",
+                            config_id=str(owner['config_id']),
+                            mode='REAL',
+                            symbol=self.symbol,
+                            action=action,
+                            price=number(payload.get('price')),
+                            quantity=payload.get('base_amount') if payload.get('base_amount') is not None else amount,
+                            notional=number(payload.get('cost')),
+                            fee_text=' · '.join(fee_parts),
+                            realized_pnl=payload.get('realized_pnl') if action in {'close_long', 'close_short'} else None,
+                            timestamp_ms=int(trade['timestamp']),
+                            order_id=order_id,
+                            trade_id=str(trade['id']),
+                            reason=str(link_meta.get('reason') or ''),
+                        ))
+                    except Exception:
+                        pass
             conn.commit()
+        if pending_notifications:
+            from backend.utils.notifications import dispatch_order_fill_notification
+            for evt in pending_notifications:
+                dispatch_order_fill_notification(evt)
         if refresh:
             # An external close changes an owned cycle even without an order link.
             with get_db_conn() as conn:

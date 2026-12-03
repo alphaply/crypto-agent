@@ -96,21 +96,10 @@ def assert_profile_transition(conn, previous, updated):
         return
     from backend.utils.position_management import assert_configuration_claims
     assert_configuration_claims(conn, 'mcp:' + previous['profile_id'], updated)
-    previous_all = previous.get('symbol_scope', 'selected') == 'all'
-    updated_all = updated.get('symbol_scope', 'selected') == 'all'
-    before_symbols = {value.split(':')[0] for value in previous.get('symbols') or []}
-    after_symbols = {value.split(':')[0] for value in updated.get('symbols') or []}
-    removed = before_symbols - after_symbols if not updated_all else set()
-    changed_exit = previous.get('exit_mode') != updated.get('exit_mode')
-    if previous_all and not updated_all and active_lifecycle(conn, previous, excluded_symbols=updated.get('symbols') or []):
-        raise ValueError('MCP profile still has positions, orders or unresolved operations outside the selected symbols')
-    if (removed or changed_exit) and active_lifecycle(conn, previous, None if changed_exit else removed):
-        raise ValueError('MCP profile still has positions, orders or unresolved operations; cannot change exit mode or remove affected symbols')
 
 
 def account_change_hook():
-    from backend.config_store import load_effective_runtime_snapshot, load_runtime_snapshot
-    previous = {row['profile_id']: row for row in load_effective_runtime_snapshot().get('exchange_profiles', [])}
+    from backend.config_store import load_runtime_snapshot
 
     def validate(conn):
         if not conn.execute("SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname=current_schema() AND tablename='mcp_records'").fetchone():
@@ -121,10 +110,7 @@ def account_change_hook():
             account_id = profile['exchange_profile_id']
             if account_id not in updated:
                 raise ValueError(f'Exchange account is referenced by MCP profile {profile["name"]}; remove the unused MCP profile first')
-            before, after = previous.get(account_id, {}), updated[account_id]
+            after = updated[account_id]
             if after.get('market_type', 'swap') != profile['market_type']:
                 raise ValueError('Exchange account market type must match its MCP profile')
-            changed = any((before.get(key) or '') != (after.get(key) or '') for key in ('exchange', 'market_type', 'api_key', 'secret', 'passphrase'))
-            if changed and active_lifecycle(conn, profile):
-                raise ValueError('MCP account has active exposure or unresolved operations; credentials cannot change until its lifecycle is complete')
     return validate

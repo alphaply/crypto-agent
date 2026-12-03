@@ -5,7 +5,6 @@ import AccessibleConfigProvider from '../src/components/AccessibleConfigProvider
 import { PreferencesContext } from '../src/app/preferences-context';
 import PositionManagementFields from '../src/components/PositionManagementFields';
 import ManagementStatus, { ManagedResource } from '../src/components/ManagementStatus';
-import ManagementLifecyclePanel from '../src/components/ManagementLifecyclePanel';
 import PerformancePanel from '../src/components/PerformancePanel';
 import MemoryExecutionSnapshot from '../src/components/MemoryExecutionSnapshot';
 import MarkdownBlock from '../src/components/MarkdownBlock';
@@ -34,7 +33,6 @@ function Fixture() {
     <main style={{ maxWidth: 1200, margin: 'auto', padding: 16 }}><Space direction="vertical" size="large" style={{ width: '100%' }}>
       <Card title={locale === 'zh' ? '任务管理范围' : 'Task management scope'}><PositionManagementFields value={config} onChange={(patch) => setConfig((old) => ({ ...old, ...patch }))} supported symbols={['ETH/USDT:USDT']} locale={locale} /></Card>
       <Card title="ETH · LONG"><ManagementStatus management={{ policy: 'visible_first_claim', scopes }} /><p>{changed ? '0.01' : '0.02'} @ 2415</p><ManagedResource resource={{ order_id: 'algo:external-tp', owner: 'fixture', source: 'external', managed: true, supported_actions: ['edit', 'cancel'], observed_at: '2026-10-14T04:31:10Z' }} /><p>TP {changed ? '2580' : '2565'} · SL 2458 · Limit 2385</p><Button onClick={() => setChanged(true)}>{locale === 'zh' ? '模拟人工减仓及改单' : 'Simulate external reduction and edit'}</Button></Card>
-      <Card><ManagementLifecyclePanel configId="fixture" /></Card>
       <PerformancePanel configId="fixture" />
       <Card title={locale === 'zh' ? '策略记忆' : 'Strategy memory'}><MarkdownBlock content="Wait for the 4h close or CPI reaction. Key levels: 2385 / 2565. Avoid raising leverage after losses." /><MemoryExecutionSnapshot memory={{ id: 12, config_id: 'fixture', bucket_start: '2026-10-14 12:00:00' }} authenticated locale={locale} /></Card>
       <McpSettingsPanel profiles={[{ profile_id: 'saved', name: 'Saved Binance', exchange: 'binance', market_type: 'swap' }]} />

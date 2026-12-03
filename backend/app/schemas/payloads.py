@@ -5,6 +5,7 @@ from backend.utils.polymarket import PolymarketSettings
 from backend.utils.run_schedule import RunScheduleRule, DcaSchedule
 from backend.utils.management_policy import ManagementScope
 from backend.app.schemas.news import NewsSettings, PricingSyncSettings
+from backend.app.schemas.notifications import NotificationSettings
 
 
 class LoginRequest(BaseModel):
@@ -82,12 +83,17 @@ class GlobalSecretsPayload(BaseModel):
     global_okx_passphrase: SecretUpdate = Field(default_factory=SecretUpdate)
     langchain_api_key: SecretUpdate = Field(default_factory=SecretUpdate)
     global_summarizer_api_key: SecretUpdate = Field(default_factory=SecretUpdate)
+    notify_serverchan_sendkey: SecretUpdate = Field(default_factory=SecretUpdate)
+    notify_pushplus_token: SecretUpdate = Field(default_factory=SecretUpdate)
+    notify_webhook_url: SecretUpdate = Field(default_factory=SecretUpdate)
+    notify_webhook_secret: SecretUpdate = Field(default_factory=SecretUpdate)
 
 
 class ConfigGlobalPayload(BaseModel):
     news: NewsSettings = Field(default_factory=NewsSettings)
     pricing_sync: PricingSyncSettings = Field(default_factory=PricingSyncSettings)
     polymarket: PolymarketSettings = Field(default_factory=PolymarketSettings)
+    notifications: NotificationSettings = Field(default_factory=NotificationSettings)
     leverage: int = 20
     enable_scheduler: bool = True
     trading_mode: str = "REAL"
@@ -142,6 +148,7 @@ class ConfigAgentPayload(BaseModel):
     symbol: str = ""
     symbols: list[str] | None = None
     enabled: bool = True
+    notify_on_fill: bool | None = None
     mode: str = "STRATEGY"
     exit_mode: Literal["attached_required", "attached_optional", "independent_exits"] | None = None
     position_management_policy: Literal['strict_owned', 'exclusive_scope', 'visible_first_claim'] | None = None
@@ -293,4 +300,10 @@ class UpdatePositionProtectionRequest(BaseModel):
     clear_stop_loss: bool = False
     clear_take_profit: bool = False
     expected_revision: int | None = Field(None, ge=0)
+
+
+class NotificationTestRequest(BaseModel):
+    channel: Literal["serverchan", "pushplus", "webhook", "all"] = "all"
+    notifications: NotificationSettings | None = None
+    secrets: dict[str, SecretUpdate | str] | None = None
 

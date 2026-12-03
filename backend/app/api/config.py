@@ -11,7 +11,7 @@ from backend.app.core.security import JWT_SECRET, JWT_ALGORITHM
 from backend.app.services.database_export import database_file_response
 
 from backend.app.core.deps import get_current_user
-from backend.app.schemas.payloads import FullImportRequest, PromptDeleteRequest, PromptSaveRequest, SaveConfigRequest
+from backend.app.schemas.payloads import FullImportRequest, NotificationTestRequest, PromptDeleteRequest, PromptSaveRequest, SaveConfigRequest
 from backend.app.services.config_service import (
     BLOCKED_PROMPT_FILES,
     delete_config_payload,
@@ -199,6 +199,23 @@ def test_polymarket(payload: dict, _: dict = Depends(get_current_user)):
         return {"success": True, "event": {**fetch_event(slug)[0], "fetched_at": datetime.now(timezone.utc).isoformat()}}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Polymarket connection failed: {exc}") from exc
+
+
+@router.post("/notifications/test")
+def test_notifications(payload: NotificationTestRequest, _: dict = Depends(get_current_user)):
+    from backend.utils.notifications import send_test_notification
+
+    raw_secrets = None
+    if payload.secrets:
+        raw_secrets = {
+            k: (v.model_dump() if hasattr(v, "model_dump") else v)
+            for k, v in payload.secrets.items()
+        }
+    return send_test_notification(
+        channel=payload.channel,
+        draft_notifications=payload.notifications.model_dump() if payload.notifications else None,
+        draft_secrets=raw_secrets,
+    )
 
 
 @router.get("")

@@ -194,6 +194,9 @@ function PositionEditorModal({ open, mode, item, symbols, configId, zh, onCancel
       closed_at_local: toLocalDateTimeInput(item?.closed_at),
       entered_quantity: item?.entered_quantity ?? null,
       remaining_quantity: item?.remaining_quantity ?? 0,
+      avg_entry_price: item?.avg_entry_price ?? null,
+      avg_exit_price: item?.avg_exit_price ?? null,
+      remaining_cost: item?.remaining_cost ?? null,
       realized_pnl_before_fees: item?.realized_pnl_before_fees ?? null,
       fee_amount: primaryFee ?? 0,
       fee_currency: defaultCurrency,
@@ -224,6 +227,9 @@ function PositionEditorModal({ open, mode, item, symbols, configId, zh, onCancel
         closed_at: fromLocalDateTimeInput(values.closed_at_local),
         entered_quantity: values.entered_quantity ?? null,
         remaining_quantity: values.remaining_quantity ?? (values.status === 'closed' ? 0 : null),
+        avg_entry_price: values.avg_entry_price ?? null,
+        avg_exit_price: values.avg_exit_price ?? null,
+        remaining_cost: values.remaining_cost ?? null,
         realized_pnl_before_fees: values.realized_pnl_before_fees ?? null,
         fees_by_currency: feesByCurrency,
         realized_net_pnl: values.realized_net_pnl ?? null,
@@ -287,6 +293,15 @@ function PositionEditorModal({ open, mode, item, symbols, configId, zh, onCancel
             <InputNumber style={{ width: '100%' }} min={0} step={0.01} />
           </Form.Item>
           <Form.Item name="remaining_quantity" label={zh ? '剩余数量' : 'Remaining quantity'}>
+            <InputNumber style={{ width: '100%' }} min={0} step={0.01} />
+          </Form.Item>
+          <Form.Item name="avg_entry_price" label={zh ? '建仓均价 / 成本价' : 'Avg entry / cost price'}>
+            <InputNumber style={{ width: '100%' }} min={0} step={0.0001} />
+          </Form.Item>
+          <Form.Item name="avg_exit_price" label={zh ? '平仓 / 卖出均价' : 'Avg exit / sell price'}>
+            <InputNumber style={{ width: '100%' }} min={0} step={0.0001} />
+          </Form.Item>
+          <Form.Item name="remaining_cost" label={zh ? '现货持仓成本 (USDT)' : 'Spot holding cost'}>
             <InputNumber style={{ width: '100%' }} min={0} step={0.01} />
           </Form.Item>
           <Form.Item name="opened_at_local" label={zh ? '开仓时间' : 'Opened at'}>
@@ -381,6 +396,20 @@ function PositionRow({ item, configId, refreshKey, zh, onEdit, onChanged }) {
         <div><dt>{zh ? '结束时间' : 'Closed'}</dt><dd>{historyDate(item.closed_at, zh)}</dd></div>
         <div><dt>{zh ? '持仓时长' : 'Duration'}</dt><dd>{days == null ? '—' : days >= 1 ? `${historyNumber(days, 1)} ${zh ? '天' : 'days'}` : `${historyNumber(item.holding_seconds / 3600, 1)} ${zh ? '小时' : 'hours'}`}</dd></div>
         <div><dt>{zh ? '累计建仓 / 剩余' : 'Entered / remaining'}</dt><dd>{historyNumber(item.entered_quantity, 8)} / {historyNumber(item.remaining_quantity, 8)}</dd></div>
+        <div>
+          <dt>{String(item.side || '').toUpperCase() === 'SPOT' ? (zh ? '成本价 / 建仓均价' : 'Cost / Entry avg') : (zh ? '建仓均价' : 'Avg entry price')}</dt>
+          <dd>{item.avg_entry_price != null ? `${historyNumber(item.avg_entry_price, 8)} ${item.currency}` : '—'}</dd>
+        </div>
+        <div>
+          <dt>{String(item.side || '').toUpperCase() === 'SPOT' ? (zh ? '卖出均价' : 'Avg sell price') : (zh ? '平仓均价' : 'Avg exit price')}</dt>
+          <dd>{item.avg_exit_price != null ? `${historyNumber(item.avg_exit_price, 8)} ${item.currency}` : '—'}</dd>
+        </div>
+        {String(item.side || '').toUpperCase() === 'SPOT' && (
+          <div>
+            <dt>{zh ? '持仓成本' : 'Holding cost'}</dt>
+            <dd>{item.remaining_cost != null ? `${formatCurrencyAmount(item.remaining_cost, item.currency)} ${item.currency}` : '—'}</dd>
+          </div>
+        )}
         <div><dt>{zh ? '费前盈亏' : 'Gross PnL'}</dt><dd>{formatCurrencyAmount(item.realized_pnl_before_fees, item.currency)} {item.currency}</dd></div>
         <div><dt>{zh ? '已记录手续费' : 'Recorded fees'}</dt><dd><Fees fees={item.fees_by_currency} zh={zh} /></dd></div>
       </dl>

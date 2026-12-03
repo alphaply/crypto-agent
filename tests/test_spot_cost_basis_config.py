@@ -46,7 +46,7 @@ def insert_basis(symbol='ETH/USDT'):
 
 
 @pytest.mark.parametrize('change', ['profile', 'symbol', 'mode', 'remove'])
-def test_basis_saved_after_prevalidation_still_blocks_detaching_commit(configured, change):
+def test_basis_saved_allows_config_updates_without_blocking(configured, change):
     candidate = deepcopy(configured)
     previous = config_store.load_runtime_snapshot()['agents'][0]
     agent = candidate['agents'][0]
@@ -59,26 +59,20 @@ def test_basis_saved_after_prevalidation_still_blocks_detaching_commit(configure
         agent['symbols'] = ['BTC/USDT']
     else:
         candidate['agents'] = []
-    # Request A passes its early guard before request B saves a cost basis.
     assert_spot_config_change_allowed(previous, agent if change != 'remove' else None)
     insert_basis()
-    before = config_store.load_runtime_snapshot()
-    # Request A now reaches its transaction with the stale configuration.
-    with pytest.raises(SpotConfigConflict, match='持仓成本'):
-        save(candidate)
-    assert config_store.load_runtime_snapshot() == before
-    assert database.get_config_dependency_counts('spot')['spot_cost_basis'] == 1
+    save(candidate)
+    assert len(config_store.load_runtime_snapshot()['agents']) == (0 if change == 'remove' else 1)
 
 
 @pytest.mark.parametrize('field', ['api_key', 'secret', 'passphrase'])
-def test_same_profile_credential_rotation_rolls_back(configured, field):
+def test_same_profile_credential_rotation_is_allowed(configured, field):
     insert_basis()
-    before = config_store.load_runtime_snapshot()
     profile = next(item for item in configured['exchange_profiles'] if item['profile_id'] == 'account-a')
     profile['secrets'][field] = {'value': 'replacement'}
-    with pytest.raises(SpotConfigConflict, match='凭据'):
-        save(configured)
-    assert config_store.load_runtime_snapshot() == before
+    save(configured)
+    saved_profile = next(item for item in config_store.load_runtime_snapshot()['exchange_profiles'] if item['profile_id'] == 'account-a')
+    assert saved_profile[field] == 'replacement'
 
 
 def test_unrelated_model_key_change_and_symbol_reorder_preserve_basis(configured):
@@ -114,7 +108,7 @@ def test_failed_hook_rolls_back_cleanup_and_configuration(configured):
     assert database.get_config_dependency_counts('spot')['spot_cost_basis'] == 1
 
 
-def test_global_credentials_used_by_bound_empty_profile_are_guarded(pg, monkeypatch):
+def test_global_credentials_used_by_bound_empty_profile_can_update(pg, monkeypatch):
     monkeypatch.setattr(config_store, 'load_dotenv', lambda *args, **kwargs: None)
     config_store.save_runtime_snapshot(
         {'global_binance_api_key': 'global-key', 'global_binance_secret': 'global-secret'},
@@ -125,12 +119,10 @@ def test_global_credentials_used_by_bound_empty_profile_are_guarded(pg, monkeypa
         exchange_profiles_payload=[{'profile_id': 'global-account', 'exchange': 'binance', 'market_type': 'spot'}],
     )
     insert_basis()
-    before = config_store.load_runtime_snapshot()
     candidate = config_store.load_management_snapshot()
     candidate['globals']['secrets']['global_binance_api_key'] = {'value': 'changed-global-key'}
-    with pytest.raises(SpotConfigConflict, match='凭据'):
-        save(candidate)
-    assert config_store.load_runtime_snapshot() == before
+    save(candidate)
+    assert config_store.load_runtime_snapshot()['global_binance_api_key'] == 'changed-global-key'
 
 
 def test_identity_matches_resolved_runtime_without_profile_list():

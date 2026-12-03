@@ -193,10 +193,35 @@ class MockTradingStore:
             return deleted
 
     def mark_order_filled(self, order_id):
+        filled_row = None
         with self._conn_factory() as conn:
             cursor = conn.cursor()
-            cursor.execute("UPDATE mock_orders SET is_filled = 1 WHERE order_id = %s", (order_id,))
+            row = cursor.execute(
+                "SELECT * FROM mock_orders WHERE order_id = %s AND COALESCE(is_filled, 0) = 0",
+                (order_id,),
+            ).fetchone()
+            cursor.execute("UPDATE mock_orders SET is_filled = 1 WHERE order_id = %s AND COALESCE(is_filled, 0) = 0", (order_id,))
+            if cursor.rowcount > 0 and row is not None:
+                filled_row = storage.record(row)
             conn.commit()
+        if filled_row:
+            try:
+                from backend.utils.notifications import OrderFillEvent, dispatch_order_fill_notification
+
+                side = str(filled_row.get("side") or "").upper()
+                dispatch_order_fill_notification(OrderFillEvent(
+                    delivery_key=f"fill:STRATEGY:entry:{order_id}",
+                    config_id=str(filled_row.get("config_id") or filled_row.get("agent_name") or ""),
+                    mode="STRATEGY",
+                    symbol=str(filled_row.get("symbol") or ""),
+                    action="open_long" if "BUY" in side else "open_short",
+                    price=float(filled_row.get("price") or 0),
+                    quantity=float(filled_row.get("amount") or 0),
+                    order_id=str(order_id),
+                    trade_id=str(order_id),
+                ))
+            except Exception:
+                pass
 
     def close_order(self, order_id, close_price=0.0, realized_pnl=0.0):
         closed_position = None
@@ -257,6 +282,24 @@ class MockTradingStore:
                 realized_pnl=realized_pnl,
                 raw={**closed_position, "close_price": close_price, "realized_pnl": realized_pnl, "close_time": close_time},
             )
+            try:
+                from backend.utils.notifications import OrderFillEvent, dispatch_order_fill_notification
+
+                side = str(closed_position.get("side") or "").upper()
+                dispatch_order_fill_notification(OrderFillEvent(
+                    delivery_key=f"fill:STRATEGY:close:{order_id}",
+                    config_id=str(closed_position.get("config_id") or closed_position.get("agent_name") or ""),
+                    mode="STRATEGY",
+                    symbol=str(closed_position.get("symbol") or ""),
+                    action="close_long" if "BUY" in side else "close_short",
+                    price=float(close_price or 0),
+                    quantity=float(closed_position.get("amount") or 0),
+                    realized_pnl=float(realized_pnl),
+                    order_id=str(order_id),
+                    trade_id=str(order_id),
+                ))
+            except Exception:
+                pass
         return result
 
     def _credit_balance(self, conn, config_id, symbol, pnl):

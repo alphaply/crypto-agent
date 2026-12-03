@@ -3,6 +3,7 @@ from __future__ import annotations
 from backend import storage
 
 import json
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -14,6 +15,28 @@ from backend.utils.exit_orders import (
 
 
 ACTIVE_EXIT_STATES = ('OPEN', 'WAITING_TRIGGER')
+_pending_notify = threading.local()
+
+
+def _queue_notify(event) -> None:
+    items = getattr(_pending_notify, 'items', None)
+    if items is None:
+        items = []
+        _pending_notify.items = items
+    items.append(event)
+
+
+def _flush_notify() -> None:
+    items = getattr(_pending_notify, 'items', None)
+    if not items:
+        return
+    _pending_notify.items = []
+    try:
+        from backend.utils.notifications import dispatch_order_fill_notification
+        for item in items:
+            dispatch_order_fill_notification(item)
+    except Exception:
+        pass
 
 
 def _migrate_exit_schema(cursor):
@@ -56,6 +79,7 @@ class MockIndependentTrading:
             conn.execute('UPDATE mock_trade_operations SET result=%s WHERE config_id=%s AND symbol=%s AND operation_id=%s',
                          (json.dumps(result), self.config_id, self.symbol, operation_id))
         conn.commit()
+        _flush_notify()
         return result
 
     def _available(self, conn):
@@ -276,12 +300,30 @@ class MockIndependentTrading:
         account = conn.execute('SELECT balance FROM mock_accounts WHERE config_id=%s', (self.config_id,)).fetchone()
         conn.execute('INSERT INTO mock_balance_history(config_id,symbol,timestamp,balance,unrealized_pnl,total_equity) VALUES(%s,%s,%s,%s,0,%s)',
                      (self.config_id,self.symbol,self._now(),account['balance'],account['balance']))
-        self._log(conn, 'fill:' + uuid.uuid4().hex, 'CLOSE_' + position['side'], quantity,fill_price,
+        fill_id = 'fill:' + uuid.uuid4().hex
+        self._log(conn, fill_id, 'CLOSE_' + position['side'], quantity,fill_price,
                   'MANUAL_CLOSE' if live['order_type']=='market' else 'SL_HIT' if exit_group(live)=='stop_loss' else 'TP_HIT',
                   live['reason'],pnl,parent=live['order_id'],status='CLOSED')
         position.update(quantity=remaining,realized_pnl=position['realized_pnl']+pnl,status=state)
         self._cleanup_cycle(conn, position)
         self._history(conn,position,fill_price)
+        try:
+            from backend.utils.notifications import OrderFillEvent
+            _queue_notify(OrderFillEvent(
+                delivery_key=f"fill:STRATEGY:ind-exit:{fill_id}",
+                config_id=self.config_id,
+                mode='STRATEGY',
+                symbol=self.symbol,
+                action='close_long' if position['side'] == 'LONG' else 'close_short',
+                price=float(fill_price),
+                quantity=float(quantity),
+                realized_pnl=float(pnl),
+                order_id=str(live['order_id']),
+                trade_id=fill_id,
+                reason=str(live.get('reason') or ''),
+            ))
+        except Exception:
+            pass
         return True
 
     def amend_entry(self, order_id, entry_price=None, amount=None, reason='', operation_id=None, pos_side=None):
@@ -544,12 +586,29 @@ class MockIndependentTrading:
                 conn.execute("UPDATE mock_orders SET status='FILLED',is_filled=1,filled_amount=amount WHERE order_id=%s",(row['order_id'],))
                 conn.execute("UPDATE mock_positions SET quantity=%s,entry_price=%s,opened_amount=opened_amount+%s,status='ACTIVE',updated_at=%s WHERE config_id=%s AND symbol=%s AND side=%s",
                              (quantity,mean,executed,self._now(),self.config_id,self.symbol,side))
-                self._log(conn,'fill:'+uuid.uuid4().hex,'ENTRY_'+row['side'],executed,row['price'],
+                entry_fill_id = 'fill:' + uuid.uuid4().hex
+                self._log(conn, entry_fill_id, 'ENTRY_'+row['side'],executed,row['price'],
                           'ENTRY_FILLED','Independent entry filled',parent=row['order_id'],status='FILLED')
                 position.update(quantity=quantity,entry_price=mean,status='ACTIVE',opened_amount=position.get('opened_amount',0)+executed)
                 self._history(conn,position)
+                try:
+                    from backend.utils.notifications import OrderFillEvent
+                    _queue_notify(OrderFillEvent(
+                        delivery_key=f"fill:STRATEGY:ind-entry:{entry_fill_id}",
+                        config_id=self.config_id,
+                        mode='STRATEGY',
+                        symbol=self.symbol,
+                        action='open_long' if side == 'LONG' else 'open_short',
+                        price=float(row['price']),
+                        quantity=float(executed),
+                        order_id=str(row['order_id']),
+                        trade_id=entry_fill_id,
+                    ))
+                except Exception:
+                    pass
                 result['filled']+=1
             conn.commit()
+        _flush_notify()
         return result
 
     def _monitor_exits(self,conn,high,low,candle_ts_ms):
