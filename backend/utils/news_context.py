@@ -686,6 +686,8 @@ def _news_digest(items: list[dict[str, Any]], symbol: str) -> str:
             lambda: llm.invoke([HumanMessage(content=prompt)]),
             logger=logger,
             context=f"news digest model={model} symbol={symbol}",
+            model=model,
+            purpose="news_digest",
         )
         digest = extract_message_text(response).strip()[:2000]
         if not digest:

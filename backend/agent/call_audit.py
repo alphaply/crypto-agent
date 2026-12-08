@@ -3,7 +3,7 @@ from typing import Any, Callable
 from contextlib import contextmanager
 import sys
 
-from backend.utils.llm_utils import extract_message_text, extract_usage, extract_reasoning_content
+from backend.utils.llm_utils import extract_message_text, extract_usage, extract_reasoning_content, record_llm_call_meta
 from backend.utils.logger import setup_logger
 
 logger = setup_logger('AgentCallAudit')
@@ -88,6 +88,12 @@ def audited_invoke(
     """Validate inside the audit boundary while retaining rejected model output."""
     from backend.database.agent_runs import start_agent_run, finish_agent_run
 
+    record_llm_call_meta(
+        model=model,
+        provider_id=provider_id,
+        config_id=config_id,
+        purpose=purpose,
+    )
     run_id = None
     try:
         run_id = start_agent_run(config_id or 'unknown', purpose, model or 'unknown', messages, tools, provider_id=provider_id, parent_run_id=parent_run_id)

@@ -1,5 +1,7 @@
 import os
+import re
 import time
+from contextvars import ContextVar
 from threading import RLock
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
@@ -23,6 +25,28 @@ _LANGSMITH_APPLIED_STATE: tuple[str, ...] | None = None
 _LANGSMITH_LOCK = RLock()
 _BAI_API_HOSTS = {"api.b.ai", "api.bankofai.io"}
 _BAI_DEFAULT_HEADERS = {"User-Agent": "crypto-agent/0.1.0"}
+_LLM_CALL_CAPTURE: ContextVar[Optional[Dict[str, Any]]] = ContextVar("_LLM_CALL_CAPTURE", default=None)
+
+
+def record_llm_call_meta(
+    *,
+    model: Optional[str] = None,
+    provider_id: Optional[str] = None,
+    config_id: Optional[str] = None,
+    purpose: Optional[str] = None,
+) -> None:
+    """Attach active audited model metadata so invoke_with_retry can report failures."""
+    target = _LLM_CALL_CAPTURE.get()
+    if not isinstance(target, dict):
+        return
+    if model:
+        target["model"] = str(model)
+    if provider_id:
+        target["provider_id"] = str(provider_id)
+    if config_id:
+        target["config_id"] = str(config_id)
+    if purpose:
+        target["purpose"] = str(purpose)
 
 
 def instruction_message(content: str, prompt_role: str | None = "system"):
@@ -921,51 +945,112 @@ def format_llm_error_message(error_type: str) -> str:
     return "模型请求失败，发生了未预期错误。"
 
 
+def _notify_llm_invocation_failure(
+    *,
+    model: Optional[str],
+    provider_id: Optional[str],
+    config_id: Optional[str],
+    purpose: Optional[str],
+    captured_meta: Dict[str, Any],
+    context: str,
+    error_type: str,
+    error_message: str,
+    exc: BaseException,
+    attempts: int,
+) -> None:
+    resolved_model = str(model or captured_meta.get("model") or "").strip()
+    if not resolved_model and context:
+        match = re.search(r"\bmodel=([^\s]+)", str(context))
+        if match:
+            resolved_model = match.group(1).strip()
+    if not resolved_model:
+        return
+    try:
+        from backend.utils.notifications import LLMErrorEvent, dispatch_llm_error_notification
+
+        dispatch_llm_error_notification(LLMErrorEvent(
+            model=resolved_model,
+            error_type=error_type,
+            error_message=error_message,
+            error_detail=str(exc) or type(exc).__name__,
+            provider_id=str(provider_id or captured_meta.get("provider_id") or "").strip(),
+            config_id=str(config_id or captured_meta.get("config_id") or "").strip(),
+            purpose=str(purpose or captured_meta.get("purpose") or "").strip(),
+            context=str(context or ""),
+            attempts=attempts,
+            timestamp_ms=int(time.time() * 1000),
+        ))
+    except Exception:
+        pass
+
+
 def invoke_with_retry(
     operation: Callable[[], Any],
     *,
     logger,
     context: str,
     on_retry: Optional[Callable[[int, int, str, BaseException], None]] = None,
+    model: Optional[str] = None,
+    provider_id: Optional[str] = None,
+    config_id: Optional[str] = None,
+    purpose: Optional[str] = None,
 ) -> Any:
     retries = max(get_llm_max_retries(), 0)
     total_attempts = retries + 1
     started_at = time.time()
+    captured_meta: Dict[str, Any] = {}
+    capture_token = _LLM_CALL_CAPTURE.set(captured_meta)
 
-    for attempt in range(1, total_attempts + 1):
-        attempt_started_at = time.monotonic()
-        logger.info(
-            f"[LLM] {context} attempt={attempt}/{total_attempts} "
-            f"configured_timeout={get_llm_timeout_seconds():g}s"
-        )
-        try:
-            result = operation()
+    try:
+        for attempt in range(1, total_attempts + 1):
+            attempt_started_at = time.monotonic()
             logger.info(
-                f"[LLM] {context} succeeded in {time.time() - started_at:.2f}s after {attempt} attempt(s)"
+                f"[LLM] {context} attempt={attempt}/{total_attempts} "
+                f"configured_timeout={get_llm_timeout_seconds():g}s"
             )
-            return result
-        except Exception as exc:
-            error_type = classify_llm_error(exc)
-            retryable = is_retryable_llm_error(error_type, exc)
-            is_last_attempt = attempt >= total_attempts
-            log_fn = logger.error if is_last_attempt or not retryable else logger.warning
-            log_fn(
-                f"[LLM] {context} failed on attempt {attempt}/{total_attempts} "
-                f"elapsed={time.monotonic() - attempt_started_at:.2f}s "
-                f"type={error_type} exc={type(exc).__name__}: {exc!r} "
-                f"cause={type(exc.__cause__).__name__ if exc.__cause__ else '-'}"
-            )
+            try:
+                result = operation()
+                logger.info(
+                    f"[LLM] {context} succeeded in {time.time() - started_at:.2f}s after {attempt} attempt(s)"
+                )
+                return result
+            except Exception as exc:
+                error_type = classify_llm_error(exc)
+                retryable = is_retryable_llm_error(error_type, exc)
+                is_last_attempt = attempt >= total_attempts
+                log_fn = logger.error if is_last_attempt or not retryable else logger.warning
+                log_fn(
+                    f"[LLM] {context} failed on attempt {attempt}/{total_attempts} "
+                    f"elapsed={time.monotonic() - attempt_started_at:.2f}s "
+                    f"type={error_type} exc={type(exc).__name__}: {exc!r} "
+                    f"cause={type(exc.__cause__).__name__ if exc.__cause__ else '-'}"
+                )
 
-            if not retryable or is_last_attempt:
-                raise LLMInvocationError(
-                    (str(exc) if isinstance(exc, LLMInvocationError) else format_llm_error_message(error_type)),
-                    error_type=error_type,
-                    retryable=retryable,
-                    attempts=attempt,
-                    original=exc,
-                ) from exc
+                if not retryable or is_last_attempt:
+                    error_message = str(exc) if isinstance(exc, LLMInvocationError) else format_llm_error_message(error_type)
+                    _notify_llm_invocation_failure(
+                        model=model,
+                        provider_id=provider_id,
+                        config_id=config_id,
+                        purpose=purpose,
+                        captured_meta=captured_meta,
+                        context=context,
+                        error_type=error_type,
+                        error_message=error_message,
+                        exc=exc,
+                        attempts=attempt,
+                    )
+                    raise LLMInvocationError(
+                        error_message,
+                        error_type=error_type,
+                        retryable=retryable,
+                        attempts=attempt,
+                        original=exc,
+                    ) from exc
 
-            if on_retry:
-                on_retry(attempt + 1, total_attempts, error_type, exc)
+                if on_retry:
+                    on_retry(attempt + 1, total_attempts, error_type, exc)
 
-            time.sleep(min(2 ** (attempt - 1), 4))
+                time.sleep(min(2 ** (attempt - 1), 4))
+    finally:
+        _LLM_CALL_CAPTURE.reset(capture_token)

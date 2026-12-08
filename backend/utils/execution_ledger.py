@@ -15,6 +15,9 @@ import time
 from datetime import datetime, timedelta
 
 from backend.database import get_db_conn, TZ_CN
+from backend.utils.logger import setup_logger
+
+logger = setup_logger('ExecutionLedger')
 
 _locks: dict[str, threading.Lock] = {}
 _guard = threading.Lock()
@@ -53,6 +56,93 @@ def merge_intervals(intervals):
     return merged
 
 
+def _build_real_fill_event(
+    config_id: str,
+    symbol: str,
+    trade_id: str,
+    order_id: str,
+    timestamp_ms: int,
+    fill_payload: dict,
+    link_role: str | None,
+    link_meta: dict | None,
+):
+    from backend.utils.fill_classification import classify_fill
+    from backend.utils.notifications import OrderFillEvent
+
+    meta = link_meta or {}
+    role, pos_side = classify_fill(fill_payload, meta, link_role)
+    if role == 'entry' and pos_side == 'LONG':
+        action = 'open_long'
+    elif role == 'entry' and pos_side == 'SHORT':
+        action = 'open_short'
+    elif role and pos_side == 'LONG':
+        action = 'close_long'
+    elif role and pos_side == 'SHORT':
+        action = 'close_short'
+    else:
+        action = 'fill'
+    fee_items = fill_payload.get('fees') or ([fill_payload['fee']] if fill_payload.get('fee') else [])
+    fee_parts = []
+    for f in fee_items:
+        if isinstance(f, dict) and f.get('cost') is not None and f.get('currency'):
+            fee_parts.append(f"{float(f['cost']):.6g} {f['currency']}")
+    base_amt = number(fill_payload.get('base_amount'))
+    qty = base_amt if base_amt is not None else number(fill_payload.get('amount'))
+    return OrderFillEvent(
+        delivery_key=f"fill:REAL:{config_id}:{symbol}:{trade_id}",
+        config_id=str(config_id),
+        mode='REAL',
+        symbol=symbol,
+        action=action,
+        price=number(fill_payload.get('price')),
+        quantity=qty,
+        notional=number(fill_payload.get('cost')),
+        fee_text=' · '.join(fee_parts),
+        realized_pnl=number(fill_payload.get('realized_pnl')) if action in {'close_long', 'close_short'} else None,
+        timestamp_ms=int(timestamp_ms),
+        order_id=str(order_id or ''),
+        trade_id=str(trade_id),
+        reason=str(meta.get('reason') or ''),
+    )
+
+
+def _collect_fill_events_from_rows(
+    config_id: str,
+    symbol: str,
+    role: str | None,
+    link_meta: dict | None,
+    rows: list,
+    *,
+    source_name: str,
+) -> list:
+    events = []
+    for row in rows:
+        try:
+            fill_payload = json.loads(row['payload'] or '{}') if row['payload'] else {}
+            events.append(_build_real_fill_event(
+                config_id,
+                symbol,
+                str(row['trade_id']),
+                str(row['order_id'] or ''),
+                int(row['timestamp_ms']),
+                fill_payload,
+                role,
+                link_meta,
+            ))
+        except Exception as exc:
+            logger.warning(f"Failed to build real fill notification on {source_name}: {exc}")
+    return events
+
+
+def _dispatch_notifications(events: list) -> None:
+    if not events:
+        return
+    from backend.utils.notifications import dispatch_order_fill_notification
+
+    for evt in events:
+        dispatch_order_fill_notification(evt)
+
+
 def register_order(
     scope: str,
     symbol: str,
@@ -65,12 +155,14 @@ def register_order(
 ):
     if not order_id:
         return
+    pending_notifications = []
     with get_db_conn() as conn:
         lock_scope(conn, 'execution-source', scope, symbol)
         existing = conn.execute('SELECT config_id,role,payload FROM execution_order_links WHERE account_scope=%s AND symbol=%s AND order_id=%s',
                                 (scope, symbol, str(order_id))).fetchone()
         from backend.utils.execution_history_work import historical_publication
-        if existing and historical_publication.get() and (
+        is_historical = bool(historical_publication.get())
+        if existing and is_historical and (
                 json.loads(existing['payload']).get('exchange_channel') or existing['role'] == 'entry'):
             return  # Historical snapshots cannot overwrite a current authoritative link.
         if existing and existing['config_id'] != config_id:
@@ -94,27 +186,42 @@ def register_order(
                 raise ValueError('Order ownership conflict')
             # Current management may change. Original fill provenance never does.
             return
+        skip_link_upsert = False
         if existing:
             prior = json.loads(existing['payload'])
             metadata = {**prior, **{k: v for k, v in metadata.items() if v is not None}}
             if prior == metadata and existing['role'] == role:
-                updated = conn.execute(
-                    'UPDATE execution_fills SET config_id=%s WHERE account_scope=%s AND symbol=%s AND order_id=%s AND config_id IS DISTINCT FROM %s',
+                skip_link_upsert = True
+                updated_rows = conn.execute(
+                    'UPDATE execution_fills SET config_id=%s WHERE account_scope=%s AND symbol=%s AND order_id=%s AND config_id IS DISTINCT FROM %s '
+                    'RETURNING trade_id, order_id, timestamp_ms, payload',
                     (config_id, scope, symbol, str(order_id), config_id),
-                ).rowcount
-                if updated:
+                ).fetchall()
+                if updated_rows:
                     from backend.utils.execution_history_work import request_history
                     request_history(config_id, scope, symbol, conn=conn)
                     conn.commit()
-                return
-        conn.execute('INSERT INTO execution_order_links(account_scope,symbol,order_id,config_id,role,payload) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(account_scope,symbol,order_id) DO UPDATE SET role=excluded.role,payload=excluded.payload',
-                     (scope, symbol, str(order_id), config_id, role, json.dumps(metadata, default=str)))
-        # Events may arrive before the order acknowledgement; reconcile ownership later.
-        conn.execute('UPDATE execution_fills SET config_id=%s WHERE account_scope=%s AND symbol=%s AND order_id=%s AND config_id IS DISTINCT FROM %s',
-                     (config_id, scope, symbol, str(order_id), config_id))
-        from backend.utils.execution_history_work import request_history
-        request_history(config_id, scope, symbol, conn=conn)
-        conn.commit()
+                    if not is_historical:
+                        pending_notifications = _collect_fill_events_from_rows(
+                            config_id, symbol, role, metadata, updated_rows, source_name='register_order',
+                        )
+        if not skip_link_upsert:
+            conn.execute('INSERT INTO execution_order_links(account_scope,symbol,order_id,config_id,role,payload) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(account_scope,symbol,order_id) DO UPDATE SET role=excluded.role,payload=excluded.payload',
+                         (scope, symbol, str(order_id), config_id, role, json.dumps(metadata, default=str)))
+            # Events may arrive before the order acknowledgement; reconcile ownership later.
+            updated_rows = conn.execute(
+                'UPDATE execution_fills SET config_id=%s WHERE account_scope=%s AND symbol=%s AND order_id=%s AND config_id IS DISTINCT FROM %s '
+                'RETURNING trade_id, order_id, timestamp_ms, payload',
+                (config_id, scope, symbol, str(order_id), config_id),
+            ).fetchall()
+            from backend.utils.execution_history_work import request_history
+            request_history(config_id, scope, symbol, conn=conn)
+            conn.commit()
+            if updated_rows and not is_historical:
+                pending_notifications = _collect_fill_events_from_rows(
+                    config_id, symbol, role, metadata, updated_rows, source_name='register_order',
+                )
+    _dispatch_notifications(pending_notifications)
 
 
 class ExecutionLedger:
@@ -222,6 +329,9 @@ class ExecutionLedger:
         """Backfill execution_fills.config_id from execution_order_links once indexing is ready."""
         if not (self.index_state.get('complete') or self.index_state.get('ownership_ready')):
             return 0
+        from backend.utils.execution_history_work import historical_publication
+        is_historical = bool(historical_publication.get())
+        pending_notifications = []
         with get_db_conn() as conn:
             lock_scope(conn, 'execution-source', self.scope, self.symbol)
             rows = conn.execute(
@@ -234,7 +344,8 @@ class ExecutionLedger:
                   AND f.account_scope = %s
                   AND f.symbol = %s
                   AND f.config_id IS NULL
-                RETURNING l.config_id''',
+                RETURNING l.config_id, l.role, l.payload AS link_payload,
+                          f.trade_id, f.order_id, f.timestamp_ms, f.payload AS fill_payload''',
                 (self.scope, self.symbol),
             ).fetchall()
             if rows:
@@ -242,7 +353,19 @@ class ExecutionLedger:
                 for owner_cid in {r[0] for r in rows if r[0]}:
                     request_history(owner_cid, self.scope, self.symbol, conn=conn)
                 conn.commit()
-            return len(rows)
+                if not is_historical:
+                    for row in rows:
+                        try:
+                            link_meta = json.loads(row['link_payload'] or '{}') if row['link_payload'] else {}
+                            fill_payload = json.loads(row['fill_payload'] or '{}') if row['fill_payload'] else {}
+                            pending_notifications.append(_build_real_fill_event(
+                                str(row['config_id']), self.symbol, str(row['trade_id']), str(row['order_id'] or ''),
+                                int(row['timestamp_ms']), fill_payload, row['role'], link_meta,
+                            ))
+                        except Exception as exc:
+                            logger.warning(f"Failed to build real fill notification on reconcile_linked_fills: {exc}")
+        _dispatch_notifications(pending_notifications)
+        return len(rows)
 
     def index_saved_plans(self):
         """Advance durable ownership migration without materializing history."""
@@ -505,48 +628,21 @@ class ExecutionLedger:
                               int(trade['timestamp']), json.dumps(payload, default=str)))
                 if previous is None and owner is not None:
                     try:
-                        from backend.utils.fill_classification import classify_fill
-                        from backend.utils.notifications import OrderFillEvent
                         link_meta = json.loads(owner['payload'] or '{}') if owner['payload'] else {}
-                        role, pos_side = classify_fill(payload, link_meta, owner['role'])
-                        if role == 'entry' and pos_side == 'LONG':
-                            action = 'open_long'
-                        elif role == 'entry' and pos_side == 'SHORT':
-                            action = 'open_short'
-                        elif role and pos_side == 'LONG':
-                            action = 'close_long'
-                        elif role and pos_side == 'SHORT':
-                            action = 'close_short'
-                        else:
-                            action = 'fill'
-                        fee_items = payload.get('fees') or ([payload['fee']] if payload.get('fee') else [])
-                        fee_parts = []
-                        for f in fee_items:
-                            if isinstance(f, dict) and f.get('cost') is not None and f.get('currency'):
-                                fee_parts.append(f"{float(f['cost']):.6g} {f['currency']}")
-                        pending_notifications.append(OrderFillEvent(
-                            delivery_key=f"fill:REAL:{owner['config_id']}:{self.symbol}:{trade['id']}",
-                            config_id=str(owner['config_id']),
-                            mode='REAL',
-                            symbol=self.symbol,
-                            action=action,
-                            price=number(payload.get('price')),
-                            quantity=payload.get('base_amount') if payload.get('base_amount') is not None else amount,
-                            notional=number(payload.get('cost')),
-                            fee_text=' · '.join(fee_parts),
-                            realized_pnl=payload.get('realized_pnl') if action in {'close_long', 'close_short'} else None,
-                            timestamp_ms=int(trade['timestamp']),
-                            order_id=order_id,
-                            trade_id=str(trade['id']),
-                            reason=str(link_meta.get('reason') or ''),
+                        pending_notifications.append(_build_real_fill_event(
+                            str(owner['config_id']),
+                            self.symbol,
+                            str(trade['id']),
+                            order_id,
+                            int(trade['timestamp']),
+                            payload,
+                            owner['role'],
+                            link_meta,
                         ))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(f"Failed to build real fill notification on ingest: {exc}")
             conn.commit()
-        if pending_notifications:
-            from backend.utils.notifications import dispatch_order_fill_notification
-            for evt in pending_notifications:
-                dispatch_order_fill_notification(evt)
+        _dispatch_notifications(pending_notifications)
         if refresh:
             # An external close changes an owned cycle even without an order link.
             with get_db_conn() as conn:

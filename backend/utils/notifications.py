@@ -25,6 +25,34 @@ TZ_CN = timezone(timedelta(hours=8))
 FILL_FRESHNESS_MS = 15 * 60 * 1000
 HTTP_TIMEOUT_SECONDS = 8.0
 
+@dataclass
+class LLMErrorEvent:
+    model: str
+    error_type: str
+    error_message: str
+    error_detail: str = ""
+    provider_id: str = ""
+    provider_name: str = ""
+    config_id: str = ""
+    purpose: str = ""
+    context: str = ""
+    attempts: int = 1
+    timestamp_ms: int | None = None
+
+
+_LLM_ERROR_LABELS: dict[str, str] = {
+    "auth_error": "鉴权失败",
+    "permission_error": "权限/余额不足",
+    "rate_limit": "限流/配额耗尽",
+    "timeout": "请求超时",
+    "bad_request": "请求被拒",
+    "stream_protocol_error": "流响应中断",
+    "api_error": "接口服务异常",
+    "message_assembly_error": "响应组装失败",
+    "persistence_error": "结果落盘失败",
+}
+
+
 _executor: ThreadPoolExecutor | None = None
 
 
@@ -267,6 +295,139 @@ def _serverchan_url(sendkey: str) -> str:
     return f"https://sctapi.ftqq.com/{key}.send"
 
 
+def _llm_error_type_label(error_type: str) -> str:
+    key = str(error_type or "").strip().lower()
+    return _LLM_ERROR_LABELS.get(key, key or "调用异常")
+
+
+def build_llm_error_delivery_key(
+    model: str,
+    provider_id: str = "",
+    *,
+    timestamp_ms: int | None = None,
+) -> str:
+    ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
+    day_cn = datetime.fromtimestamp(ts / 1000, TZ_CN).strftime("%Y-%m-%d")
+    model_clean = str(model or "unknown").strip().lower() or "unknown"
+    provider_clean = str(provider_id or "").strip().lower()
+    model_key = f"{provider_clean}:{model_clean}" if provider_clean else model_clean
+    return f"llm_error:{day_cn}:{model_key}"
+
+
+def format_llm_error_notification(
+    event: LLMErrorEvent,
+    *,
+    task_title: str = "",
+    provider_name: str = "",
+) -> dict[str, Any]:
+    """Render title, Markdown, HTML card, and structured data for an LLM error alert."""
+    from backend.utils.log_safety import redact_log_text
+
+    friendly_type = _llm_error_type_label(event.error_type)
+    model_display = str(event.model or "unknown").strip() or "unknown"
+    provider_display = (provider_name or event.provider_name or event.provider_id or "").strip()
+    time_str = _fmt_time(event.timestamp_ms)
+    task_display = (task_title or event.config_id or "").strip()
+    purpose_display = str(event.purpose or "").strip()
+
+    raw_detail = " ".join(str(event.error_detail or "").split())
+    clean_detail = redact_log_text(raw_detail) if raw_detail else ""
+    if len(clean_detail) > 300:
+        clean_detail = clean_detail[:297] + "..."
+
+    clean_message = redact_log_text(" ".join(str(event.error_message or "").split())) or "模型调用失败"
+    clean_context = redact_log_text(" ".join(str(event.context or "").split()))
+    if len(clean_context) > 160:
+        clean_context = clean_context[:157] + "..."
+
+    title = f"⚠️ [LLM报错] {model_display} | {friendly_type}"
+    rows: list[tuple[str, str]] = [("异常模型", f"`{model_display}`")]
+    if provider_display:
+        rows.append(("服务商", provider_display))
+    rows.append(("错误类型", f"**{friendly_type}** (`{event.error_type or 'unknown'}`)"))
+    rows.append(("错误说明", clean_message))
+    if task_display:
+        rows.append(("所属任务", task_display))
+    if purpose_display:
+        rows.append(("调用场景", purpose_display))
+    rows.append(("尝试次数", f"{max(1, int(event.attempts or 1))} 次"))
+    rows.append(("触发时间", time_str))
+
+    md_lines = [
+        f"### {title}",
+        "",
+        "| 项目 | 详情 |",
+        "| :--- | :--- |",
+    ]
+    for label, val in rows:
+        md_lines.append(f"| {label} | {val} |")
+    if clean_detail:
+        md_lines.extend(["", f"> ❗ **错误详情**：{clean_detail}"])
+    elif clean_context:
+        md_lines.extend(["", f"> ℹ️ **上下文**：{clean_context}"])
+    md_lines.extend(["", "> 🔔 同一模型每天最多提醒一次，请及时检查 API 余额、配额或密钥配置。"])
+    markdown = "\n".join(md_lines)
+
+    esc = html.escape
+    detail_text = clean_detail or clean_context
+    detail_block = ""
+    if detail_text:
+        detail_label = "错误详情：" if clean_detail else "上下文："
+        detail_block = (
+            f'<div style="margin-top:12px;padding:10px 12px;border-left:3px solid #dc2626;'
+            f'background:#fef2f2;border-radius:6px;font-size:12.5px;color:#7f1d1d;line-height:1.55;">'
+            f'<strong>{detail_label}</strong>{esc(detail_text)}</div>'
+        )
+    table_rows = []
+    if provider_display:
+        table_rows.append(("服务商", provider_display))
+    table_rows.append(("错误类型", f"{friendly_type} ({event.error_type or 'unknown'})"))
+    table_rows.append(("错误说明", clean_message))
+    if task_display:
+        table_rows.append(("所属任务", task_display))
+    if purpose_display:
+        table_rows.append(("调用场景", purpose_display))
+    table_rows.append(("尝试次数", f"{max(1, int(event.attempts or 1))} 次"))
+    table_rows.append(("触发时间", time_str))
+    rows_html = "".join(
+        f'<tr><td style="padding:6px 0;color:#64748b;border-bottom:1px solid #f1f5f9;">{esc(lbl)}</td>'
+        f'<td style="padding:6px 0;text-align:right;font-weight:500;border-bottom:1px solid #f1f5f9;">{esc(val)}</td></tr>'
+        for lbl, val in table_rows
+    )
+    html_card = (
+        '<div style="max-width:560px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif;'
+        'background:#ffffff;border:1px solid #fecaca;border-radius:14px;overflow:hidden;color:#0f172a;">'
+        '<div style="height:4px;background:#dc2626;"></div>'
+        '<div style="padding:16px 18px;">'
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">'
+        f'<strong style="font-size:16px;color:#0f172a;">{esc(model_display)}</strong>'
+        f'<span style="display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;background:#dc2626;color:#ffffff;">{esc(friendly_type)}</span>'
+        '</div>'
+        f'<table style="width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;">{rows_html}</table>'
+        f'{detail_block}'
+        '<div style="margin-top:12px;font-size:11.5px;color:#64748b;">'
+        '同一模型每天最多提醒一次，请及时检查 API 余额、配额或密钥配置。</div>'
+        '</div></div>'
+    )
+
+    structured = {
+        **asdict(event),
+        "error_message": clean_message,
+        "error_detail": clean_detail,
+        "context": clean_context,
+        "provider_name": provider_display,
+        "task_title": task_display,
+        "error_type_label": friendly_type,
+        "time_cn": time_str,
+    }
+    return {
+        "title": title,
+        "markdown": markdown,
+        "html": html_card,
+        "data": structured,
+    }
+
+
 def _send_serverchan(sendkey: str, formatted: dict[str, Any]) -> None:
     url = _serverchan_url(sendkey)
     resp = httpx.post(
@@ -312,13 +473,14 @@ def _send_webhook(
     *,
     secret: str = "",
     headers: dict[str, str] | None = None,
+    event_type: str = "order_filled",
 ) -> None:
     clean_url = url.strip()
     parsed = urlsplit(clean_url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("Webhook 地址必须是有效的 HTTP(S) URL")
     body = {
-        "event": "order_filled",
+        "event": event_type,
         "title": formatted["title"],
         "markdown": formatted["markdown"],
         "data": formatted["data"],
@@ -391,31 +553,19 @@ def _finish_delivery(delivery_key: str, channel: str, status: str, error: str | 
         conn.commit()
 
 
-def process_order_fill_notification(
-    event: OrderFillEvent,
+def _deliver_to_enabled_channels(
     *,
-    snapshot: dict[str, Any] | None = None,
-    now_ms: int | None = None,
-    dedup: bool = True,
+    delivery_key: str,
+    config_id: str,
+    formatted: dict[str, Any],
+    snapshot: dict[str, Any],
+    settings: NotificationSettings,
+    dedup: bool,
+    webhook_event: str,
 ) -> dict[str, dict[str, Any]]:
-    """Synchronously evaluate eligibility, format, deduplicate, and send across enabled channels."""
-    if snapshot is None:
-        from backend.config_store import load_effective_runtime_snapshot
-        snapshot = load_effective_runtime_snapshot()
-
-    settings = NotificationSettings.model_validate(snapshot.get("notifications") or {})
-    current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    eligible, task_title = _is_eligible(event, snapshot, settings, now_ms=current_ms)
-    if not eligible:
-        return {}
-
-    if not event.task_title and task_title:
-        event = OrderFillEvent(**{**asdict(event), "task_title": task_title})
-
-    formatted = format_notification(event)
     results: dict[str, dict[str, Any]] = {}
-
     channels: list[tuple[str, Any]] = []
+
     sc_key = str(snapshot.get("notify_serverchan_sendkey") or "").strip()
     if settings.serverchan_enabled and sc_key:
         channels.append(("serverchan", lambda: _send_serverchan(sc_key, formatted)))
@@ -442,25 +592,59 @@ def process_order_fill_notification(
                 formatted,
                 secret=wh_secret,
                 headers=settings.webhook_headers,
+                event_type=webhook_event,
             ),
         ))
 
     for channel, sender in channels:
-        if dedup and not _claim_delivery(event.delivery_key, event.config_id, channel):
+        if dedup and not _claim_delivery(delivery_key, config_id, channel):
             results[channel] = {"ok": True, "skipped": "duplicate"}
             continue
         try:
             sender()
             if dedup:
-                _finish_delivery(event.delivery_key, channel, "sent")
+                _finish_delivery(delivery_key, channel, "sent")
             results[channel] = {"ok": True, "message": "发送成功"}
         except Exception as exc:
             err = str(exc) or type(exc).__name__
-            logger.warning(f"Notification delivery failed channel={channel} key={event.delivery_key}: {err}")
+            logger.warning(f"Notification delivery failed channel={channel} key={delivery_key}: {err}")
             if dedup:
-                _finish_delivery(event.delivery_key, channel, "failed", err)
+                _finish_delivery(delivery_key, channel, "failed", err)
             results[channel] = {"ok": False, "message": err}
     return results
+
+
+def process_order_fill_notification(
+    event: OrderFillEvent,
+    *,
+    snapshot: dict[str, Any] | None = None,
+    now_ms: int | None = None,
+    dedup: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Synchronously evaluate eligibility, format, deduplicate, and send across enabled channels."""
+    if snapshot is None:
+        from backend.config_store import load_effective_runtime_snapshot
+        snapshot = load_effective_runtime_snapshot()
+
+    settings = NotificationSettings.model_validate(snapshot.get("notifications") or {})
+    current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    eligible, task_title = _is_eligible(event, snapshot, settings, now_ms=current_ms)
+    if not eligible:
+        return {}
+
+    if not event.task_title and task_title:
+        event = OrderFillEvent(**{**asdict(event), "task_title": task_title})
+
+    formatted = format_notification(event)
+    return _deliver_to_enabled_channels(
+        delivery_key=event.delivery_key,
+        config_id=event.config_id,
+        formatted=formatted,
+        snapshot=snapshot,
+        settings=settings,
+        dedup=dedup,
+        webhook_event="order_filled",
+    )
 
 
 def dispatch_order_fill_notification(event: OrderFillEvent) -> None:
@@ -469,6 +653,64 @@ def dispatch_order_fill_notification(event: OrderFillEvent) -> None:
         _get_executor().submit(process_order_fill_notification, event)
     except Exception as exc:
         logger.warning(f"Failed to enqueue fill notification: {exc}")
+
+
+def process_llm_error_notification(
+    event: LLMErrorEvent,
+    *,
+    snapshot: dict[str, Any] | None = None,
+    dedup: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate eligibility, deduplicate once per model per CN day, and send LLM error alert."""
+    model_name = str(event.model or "").strip()
+    if not model_name:
+        return {}
+    if snapshot is None:
+        from backend.config_store import load_effective_runtime_snapshot
+        snapshot = load_effective_runtime_snapshot()
+
+    settings = NotificationSettings.model_validate(snapshot.get("notifications") or {})
+    if not settings.enabled or not settings.notify_llm_error:
+        return {}
+
+    provider_name = str(event.provider_name or "").strip()
+    if not provider_name and event.provider_id:
+        provider = next(
+            (item for item in (snapshot.get("llm_providers") or []) if item.get("provider_id") == event.provider_id),
+            None,
+        )
+        if provider:
+            provider_name = str(provider.get("name") or "").strip()
+
+    task_title = ""
+    if event.config_id:
+        agent = next((item for item in (snapshot.get("agents") or []) if item.get("config_id") == event.config_id), None)
+        if agent:
+            task_title = str(agent.get("title") or "").strip() or str(agent.get("symbol") or "").strip() or event.config_id
+
+    delivery_key = build_llm_error_delivery_key(
+        model_name,
+        event.provider_id,
+        timestamp_ms=event.timestamp_ms,
+    )
+    formatted = format_llm_error_notification(event, task_title=task_title, provider_name=provider_name)
+    return _deliver_to_enabled_channels(
+        delivery_key=delivery_key,
+        config_id=event.config_id or "llm",
+        formatted=formatted,
+        snapshot=snapshot,
+        settings=settings,
+        dedup=dedup,
+        webhook_event="llm_error",
+    )
+
+
+def dispatch_llm_error_notification(event: LLMErrorEvent) -> None:
+    """Queue an LLM error notification in the background without blocking execution."""
+    try:
+        _get_executor().submit(process_llm_error_notification, event)
+    except Exception as exc:
+        logger.warning(f"Failed to enqueue LLM error notification: {exc}")
 
 
 def send_test_notification(

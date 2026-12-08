@@ -16,6 +16,7 @@ class NotificationSettings(BaseModel):
     notify_real: bool = True
     notify_spot: bool = True
     notify_mock: bool = False
+    notify_llm_error: bool = True
 
 
 def default_notification_settings() -> dict:

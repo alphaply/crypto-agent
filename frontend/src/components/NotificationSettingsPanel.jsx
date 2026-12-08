@@ -56,6 +56,7 @@ export default function NotificationSettingsPanel({
     notify_real: true,
     notify_spot: true,
     notify_mock: false,
+    notify_llm_error: true,
     ...value,
   };
 
@@ -98,11 +99,11 @@ export default function NotificationSettingsPanel({
       <Alert
         type="info"
         showIcon
-        message={zh ? '订单成交即时推送' : 'Instant Order Fill Notifications'}
+        message={zh ? '订单成交与异常通知推送' : 'Order Fill & Alert Notifications'}
         description={
           zh
-            ? '当实盘合约、现货或模拟盘有新成交时自动推送通知卡片（15 分钟内的成交才会触发，历史补录不会刷屏；同一笔成交不会重复发送）。'
-            : 'Automatically pushes formatted fill cards on new fills (only fills within 15 minutes are sent; duplicates and historical backfills are skipped).'
+            ? '当实盘合约、现货或模拟盘有新成交时自动推送通知卡片（15 分钟内的成交才会触发，历史补录不会刷屏；同一笔成交不会重复发送）。同时支持 LLM 模型调用报错提醒（同一模型每天最多推送一次，方便及时排查余额或密钥问题）。'
+            : 'Automatically pushes formatted fill cards on new fills (only fills within 15 minutes are sent; duplicates and historical backfills are skipped), plus daily per-model LLM error alerts.'
         }
       />
 
@@ -136,6 +137,10 @@ export default function NotificationSettingsPanel({
           <div className="form-field">
             <label>{zh ? '模拟盘默认推送' : 'Mock strategy default'}</label>
             <Switch checked={Boolean(settings.notify_mock)} onChange={(notify_mock) => update({ notify_mock })} />
+          </div>
+          <div className="form-field">
+            <label>{zh ? 'LLM 报错提醒（每模型每天 1 次）' : 'LLM error alerts (max 1/day per model)'}</label>
+            <Switch checked={settings.notify_llm_error !== false} onChange={(notify_llm_error) => update({ notify_llm_error })} />
           </div>
         </div>
         <Text type="secondary" style={{ display: 'block', marginTop: 8 }}>

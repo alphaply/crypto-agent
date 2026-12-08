@@ -205,7 +205,15 @@ def run_memory_review(source: str, agent_config: dict, *, operation_id: str) -> 
                 active_audit = None
                 raise
 
-        summary = invoke_with_retry(invoke_model, logger=logger, context=f"memory model={model} config_id={config_id}")
+        summary = invoke_with_retry(
+            invoke_model,
+            logger=logger,
+            context=f"memory model={model} config_id={config_id}",
+            model=model,
+            provider_id=resolve_summarizer_provider_id(agent_config),
+            config_id=config_id,
+            purpose="memory_review",
+        )
         metadata = {"output_format": "plain_text"}
         _finish_audit(active_audit, status="success", output=extract_message_text(response), usage=usage,
                       details={**_response_audit_fields(response).get('details', {}), **details, "memory_summary": summary,
