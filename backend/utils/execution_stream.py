@@ -22,6 +22,11 @@ async def consume(client, ledger, stop):
             try:
                 trades = await asyncio.wait_for(client.watch_my_trades(ledger.symbol), timeout=1)
                 ledger.ingest(trades or [])
+                if trades:
+                    try:
+                        await asyncio.to_thread(ledger.reconcile_conditional_children)
+                    except Exception as child_exc:
+                        logger.warning(f'User-trade stream child reconciliation skipped ({type(child_exc).__name__}): {child_exc}')
                 backoff = 1
             except asyncio.TimeoutError:
                 # No new trade is normal. REST independently catches any missed fills.

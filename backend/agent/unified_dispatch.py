@@ -360,7 +360,17 @@ def _refresh_attached_operation(config_id, symbol, operation_id, previous, *, na
         missing_fill = any(order.get('filled') is None for _, _, order in observed)
         if action == 'protect':
             result['order_ids'] = [channel + ':' + str(record['id']) for channel, record, _ in observed]
-            result['status'] = 'pending' if missing_fill else 'completed' if all(record.get('status') == 'open' for _, record, _ in observed) else 'unknown'
+            # Untriggered conditional/algo orders legitimately report filled=None; only
+            # treat triggered/pending legs without verified child identity as pending.
+            protect_pending = any(
+                record.get('fill_pending') or (record.get('triggered') and not record.get('execution_order_id'))
+                for _, record, _ in observed
+            )
+            protect_settled = all(
+                record.get('status') in {'open', 'closed', 'filled', 'canceled', 'cancelled', 'expired'}
+                for _, record, _ in observed
+            )
+            result['status'] = 'pending' if protect_pending else 'completed' if protect_settled else 'unknown'
             if cleanup:
                 result['cleanup'] = {'status': 'pending', 'blocking_order_ids': cleanup,
                                      'error_code': 'old_protection_cleanup_pending'}
@@ -543,8 +553,20 @@ def _attached_real(action, config_id, symbol, cfg, operation_id, mt):
         if isinstance(result, dict) and result.get('id'):
             from backend.utils.execution_ledger import register_order
             try:
-                register_order(service.account_scope, market['symbol'], str(result['id']), config_id,
-                               'agent_exit', reason=action.reason, side=action.side, operation_id=operation_id)
+                is_cond = action.order_type == 'stop_market'
+                reg_id = ('algo:' + str(result['id'])) if is_cond else str(result['id'])
+                reg_role = 'stop_loss' if is_cond else 'agent_exit'
+                register_order(
+                    service.account_scope,
+                    market['symbol'],
+                    reg_id,
+                    config_id,
+                    reg_role,
+                    reason=action.reason,
+                    side=action.side,
+                    operation_id=operation_id,
+                    exchange_channel='algo' if is_cond else 'regular',
+                )
             except Exception as exc:
                 receipt['warnings'] = [{'reason_code': 'audit_write_failed', 'error': str(exc)}]
         return receipt

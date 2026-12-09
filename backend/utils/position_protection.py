@@ -223,19 +223,23 @@ class PositionProtection:
         return None
 
     def _query(self, record, symbol, trigger=False):
-        params = {"trigger": True} if trigger else {}
-        if not record.get("id"):
-            if self.ex.id in {"binance", "binanceusdm"} and trigger:
-                params["clientAlgoId"] = record["client_id"]
-            else:
+        from backend.utils.exit_orders import extract_conditional_execution_order_id, fetch_conditional_order
+        if trigger:
+            order = fetch_conditional_order(
+                self.ex, record.get("id"), symbol, client_id=record.get("client_id"),
+            )
+            if order is None:
+                return None
+        else:
+            params = {}
+            if not record.get("id"):
                 params["clientOrderId"] = record["client_id"]
-        try:
-            order = self.ex.fetch_order(record.get("id"), symbol, params=params)
-        except ccxt.OrderNotFound:
-            return None
+            try:
+                order = self.ex.fetch_order(record.get("id"), symbol, params=params)
+            except ccxt.OrderNotFound:
+                return None
         if not order or not order.get("id"):
             raise RuntimeError("Exchange returned no verifiable order ID")
-        from backend.utils.exit_orders import extract_conditional_execution_order_id
         record.update(id=str(order["id"]), status=order.get("status"),
                       filled=float(order.get("filled") or 0))
         info = order.get('info') or {}

@@ -377,20 +377,25 @@ class ExecutionLedger:
 
     def reconcile_conditional_children(self, *, max_queries: int = 10, cooldown_seconds: int = 300) -> int:
         """Resolve triggered conditional/algo order links to their regular child order IDs."""
-        import ccxt
-        from backend.utils.exit_orders import extract_conditional_execution_order_id
+        from backend.utils.exit_orders import (
+            extract_conditional_execution_order_ids,
+            fetch_conditional_order,
+        )
         with get_db_conn() as conn:
-            has_unattributed = conn.execute(
-                'SELECT 1 FROM execution_fills WHERE account_scope=%s AND symbol=%s AND config_id IS NULL LIMIT 1',
+            unattributed_row = conn.execute(
+                'SELECT MAX(timestamp_ms) FROM execution_fills WHERE account_scope=%s AND symbol=%s AND config_id IS NULL',
                 (self.scope, self.symbol),
             ).fetchone()
-            if not has_unattributed:
+            latest_unattributed_ms = unattributed_row[0] if unattributed_row else None
+            if latest_unattributed_ms is None:
                 return 0
             candidates = conn.execute(
                 """SELECT l.storage_id, l.order_id, l.role, l.payload
                 FROM execution_order_links l
                 WHERE l.account_scope=%s AND l.symbol=%s AND l.config_id=%s
                   AND (l.order_id LIKE 'algo:%%'
+                       OR l.payload LIKE '%%"exchange_channel": "algo"%%'
+                       OR l.payload LIKE '%%"exchange_channel":"algo"%%'
                        OR (l.role IN ('stop_loss', 'take_profit')
                            AND NOT EXISTS (
                                SELECT 1 FROM execution_fills f
@@ -402,6 +407,8 @@ class ExecutionLedger:
                 (self.scope, self.symbol, self.config_id),
             ).fetchall()
         now = time.time()
+        latest_unattributed_sec = (float(latest_unattributed_ms) / 1000.0) if isinstance(latest_unattributed_ms, (int, float)) else 0.0
+        fast_retry_seconds = min(15, cooldown_seconds)
         resolved = 0
         queried = 0
         for row in candidates:
@@ -411,45 +418,64 @@ class ExecutionLedger:
             if meta.get('resolved_execution_order_id') or meta.get('child_resolution_state') == 'terminal_no_child':
                 continue
             checked_at = meta.get('child_check_at')
-            if isinstance(checked_at, (int, float)) and now - checked_at < cooldown_seconds:
-                continue
+            if isinstance(checked_at, (int, float)):
+                # If a brand-new unattributed fill arrived after the last check, or the
+                # exchange already reported triggering without a child ID yet, bypass
+                # the 5-minute idle cooldown so stop-loss fills confirm within seconds.
+                needs_fast_retry = (
+                    latest_unattributed_sec > checked_at - 5.0
+                    or meta.get('child_resolution_state') == 'awaiting_child'
+                )
+                effective_cooldown = fast_retry_seconds if needs_fast_retry else cooldown_seconds
+                if now - checked_at < effective_cooldown:
+                    continue
             order_id = str(row['order_id'])
             raw_id = order_id.removeprefix('algo:')
             if not raw_id:
                 continue
             queried += 1
             try:
-                order = self.exchange.fetch_order(raw_id, self.symbol, params={'trigger': True})
-            except ccxt.OrderNotFound:
+                order = fetch_conditional_order(self.exchange, raw_id, self.symbol)
+            except Exception as exc:
+                logger.warning(
+                    f"reconcile_conditional_children query failed scope={self.scope} symbol={self.symbol} order_id={order_id}: {exc}"
+                )
                 meta['child_check_at'] = now
                 self._update_order_link_metadata(order_id, meta)
                 continue
-            except Exception:
+            if not order:
                 meta['child_check_at'] = now
                 self._update_order_link_metadata(order_id, meta)
                 continue
             info = (order or {}).get('info') or {}
             native_status = str(info.get('algoStatus') or info.get('state') or '').upper()
-            actual_id = extract_conditional_execution_order_id(order, self.exchange.id)
-            if actual_id:
-                register_order(
-                    self.scope,
-                    self.symbol,
-                    actual_id,
-                    self.config_id,
-                    row['role'],
-                    side=meta.get('side'),
-                    episode_id=meta.get('episode_id'),
-                    trigger_price=meta.get('trigger_price'),
-                    source=meta.get('source'),
-                    parent_algo_id=raw_id,
-                    exchange_channel='regular',
-                )
-                meta['resolved_execution_order_id'] = actual_id
+            actual_ids = extract_conditional_execution_order_ids(order, self.exchange.id)
+            if actual_ids:
+                for actual_id in actual_ids:
+                    register_order(
+                        self.scope,
+                        self.symbol,
+                        actual_id,
+                        self.config_id,
+                        row['role'],
+                        side=meta.get('side'),
+                        episode_id=meta.get('episode_id'),
+                        trigger_price=meta.get('trigger_price'),
+                        source=meta.get('source'),
+                        parent_algo_id=raw_id,
+                        exchange_channel='regular',
+                    )
+                meta['resolved_execution_order_id'] = actual_ids[0]
+                if len(actual_ids) > 1:
+                    meta['resolved_execution_order_ids'] = actual_ids
                 meta['child_resolution_state'] = 'resolved'
                 meta['child_check_at'] = now
                 self._update_order_link_metadata(order_id, meta)
                 resolved += 1
+            elif native_status in {'TRIGGERED', 'TRIGGERING', 'FINISHED', 'EFFECTIVE'}:
+                meta['child_resolution_state'] = 'awaiting_child'
+                meta['child_check_at'] = now
+                self._update_order_link_metadata(order_id, meta)
             elif native_status in {'CANCELED', 'CANCELLED', 'EXPIRED', 'REJECTED'}:
                 meta['child_resolution_state'] = 'terminal_no_child'
                 meta['child_check_at'] = now

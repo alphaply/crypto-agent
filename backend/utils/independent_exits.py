@@ -19,7 +19,7 @@ from backend.utils.position_protection import PositionProtection, TERMINAL, _loc
 from backend.utils.position_management import managed_action, ensure_managed, enabled as management_enabled
 from backend.utils.exit_orders import (
     LIMIT_TYPES, canonical_order_type, exit_group,
-    extract_conditional_execution_order_id, is_conditional,
+    extract_conditional_execution_order_id, fetch_conditional_order, is_conditional,
     normalize_close, observed_order_status, order_reference, parse_order_reference,
     positive_number, validate_exit_order,
 )
@@ -165,7 +165,14 @@ class IndependentExits(PositionProtection):
                 budget['calls'] += 1
                 self.ex.timeout = min(old_timeout or 2000, max(1, int(remaining * 1000)))
             try:
-                order = self.ex.fetch_order(child or record.get('id'), symbol, params=params)
+                if conditional:
+                    order = fetch_conditional_order(
+                        self.ex, record.get('id'), symbol, client_id=record.get('client_id'),
+                    )
+                    if order is None:
+                        return None
+                else:
+                    order = self.ex.fetch_order(child or record.get('id'), symbol, params=params)
             finally:
                 if budget is not None:
                     if old_timeout is None:

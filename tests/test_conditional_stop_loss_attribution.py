@@ -292,3 +292,182 @@ def test_reconcile_conditional_children_unit_without_pg(monkeypatch):
     # Short-circuits with zero exchange calls once unattributed fills are gone
     assert ledger.reconcile_conditional_children() == 0
     assert len(calls) == 1
+
+
+def test_fetch_conditional_order_falls_back_to_okx_and_binance_history():
+    import ccxt
+    from backend.utils.exit_orders import (
+        extract_conditional_execution_order_ids,
+        fetch_conditional_order,
+    )
+
+    # 1. OKX returns OrderNotFound (51603) on /trade/order-algo after trigger; falls back to algo history
+    okx_hist_calls = []
+
+    def okx_fetch_order(oid, sym, params=None):
+        raise ccxt.OrderNotFound('51603 Order does not exist')
+
+    def okx_fetch_closed(sym, params=None):
+        okx_hist_calls.append(params)
+        if params.get('ordType') == 'conditional':
+            return [{
+                'id': 'okx-algo-1',
+                'status': 'closed',
+                'info': {'algoId': 'okx-algo-1', 'state': 'effective', 'ordId': '', 'ordIdList': ['child-a', 'child-b']},
+            }]
+        return []
+
+    okx_ex = SimpleNamespace(
+        id='okx',
+        fetch_order=okx_fetch_order,
+        fetch_closed_orders=okx_fetch_closed,
+        fetch_canceled_orders=lambda *a, **kw: [],
+    )
+    okx_order = fetch_conditional_order(okx_ex, 'okx-algo-1', 'BTC/USDT:USDT')
+    assert okx_order is not None
+    assert extract_conditional_execution_order_ids(okx_order, 'okx') == ['child-a', 'child-b']
+    assert okx_hist_calls == [{'trigger': True, 'ordType': 'conditional', 'algoId': 'okx-algo-1'}]
+
+    # 2. Binance returns OrderNotFound (-2013) on /fapi/v1/algoOrder; falls back to /fapi/v1/allAlgoOrders
+    bn_hist_calls = []
+    bn_ex = SimpleNamespace(
+        id='binanceusdm',
+        fetch_order=lambda oid, sym, params=None: (_ for _ in ()).throw(ccxt.OrderNotFound('-2013')),
+        fetch_orders=lambda sym, limit=None, params=None: (
+            bn_hist_calls.append((sym, limit, params)),
+            [{'id': 'bn-algo-9', 'status': 'closed', 'info': {'algoId': 'bn-algo-9', 'algoStatus': 'FINISHED', 'actualOrderId': '99002'}}],
+        )[1],
+    )
+    bn_order = fetch_conditional_order(bn_ex, 'bn-algo-9', 'BTC/USDT:USDT')
+    assert bn_order is not None
+    assert extract_conditional_execution_order_ids(bn_order, 'binanceusdm') == ['99002']
+    assert bn_hist_calls == [('BTC/USDT:USDT', 50, {'trigger': True, 'algoId': 'bn-algo-9'})]
+
+
+def test_reconcile_conditional_children_bypasses_300s_cooldown_on_new_fill_and_okx_history(monkeypatch):
+    import time
+    import ccxt
+
+    now = time.time()
+    # Link was checked 30s ago (< 300s idle cooldown), but a brand-new unattributed fill arrived 10s ago.
+    links = {
+        'algo:okx-sl-1': {
+            'storage_id': 20,
+            'order_id': 'algo:okx-sl-1',
+            'role': 'stop_loss',
+            'payload': json.dumps({
+                'side': 'LONG',
+                'episode_id': 'ep-2',
+                'trigger_price': 90.0,
+                'child_check_at': now - 30,
+            }),
+        },
+    }
+    registered = []
+    latest_unattributed_ms = int((now - 10) * 1000)
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, sql, params=None):
+            if 'SELECT MAX(timestamp_ms) FROM execution_fills' in sql:
+                return SimpleNamespace(fetchone=lambda: (latest_unattributed_ms,))
+            if 'FROM execution_order_links l' in sql:
+                return SimpleNamespace(fetchall=lambda: [links['algo:okx-sl-1']])
+            if 'UPDATE execution_order_links SET payload' in sql:
+                payload, _scope, _sym, oid = params
+                links[oid]['payload'] = payload
+                return SimpleNamespace(rowcount=1)
+            raise AssertionError(f'Unexpected SQL: {sql}')
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(execution_ledger, 'get_db_conn', lambda: FakeConn())
+    monkeypatch.setattr(execution_ledger, 'lock_scope', lambda *a, **kw: None)
+    monkeypatch.setattr(
+        execution_ledger,
+        'register_order',
+        lambda scope, symbol, oid, cid, role, **meta: registered.append((oid, role, meta)),
+    )
+
+    ledger = execution_ledger.ExecutionLedger.__new__(execution_ledger.ExecutionLedger)
+    ledger.scope = 'scope-okx'
+    ledger.symbol = 'BTC/USDT:USDT'
+    ledger.config_id = 'cfg-okx'
+    ledger.exchange = SimpleNamespace(
+        id='okx',
+        fetch_order=lambda oid, sym, params=None: (_ for _ in ()).throw(ccxt.OrderNotFound('51603')),
+        fetch_closed_orders=lambda sym, params=None: (
+            [{
+                'id': 'okx-sl-1',
+                'status': 'closed',
+                'info': {'algoId': 'okx-sl-1', 'state': 'effective', 'ordId': '', 'ordIdList': ['child-1', 'child-2']},
+            }]
+            if params.get('ordType') == 'conditional' else []
+        ),
+        fetch_canceled_orders=lambda *a, **kw: [],
+    )
+
+    assert ledger.reconcile_conditional_children(cooldown_seconds=300) == 1
+    assert [r[0] for r in registered] == ['child-1', 'child-2']
+    saved_meta = json.loads(links['algo:okx-sl-1']['payload'])
+    assert saved_meta['resolved_execution_order_id'] == 'child-1'
+    assert saved_meta['resolved_execution_order_ids'] == ['child-1', 'child-2']
+    assert saved_meta['child_resolution_state'] == 'resolved'
+
+
+def test_refresh_attached_protect_operation_settled_after_stop_loss_trigger(monkeypatch):
+    from backend.agent import unified_dispatch
+
+    plan = {
+        'account_scope': 'scope-1',
+        'symbol': 'BTC/USDT:USDT',
+        'side': 'LONG',
+        'revision': 2,
+        'record_version': 3,
+        'stop_loss': 90.0,
+        'take_profit': None,
+        'legs': [
+            {'id': 'algo-sl-1', 'kind': 'sl', 'trigger_price': 90.0, 'status': 'open'},
+        ],
+    }
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute(self, sql, params=None):
+            if 'FROM trade_operation_requests' in sql:
+                return SimpleNamespace(fetchone=lambda: (json.dumps({
+                    'action': 'protect',
+                    'arguments': {'side': 'LONG', 'stop_loss': 90.0},
+                }),))
+            return SimpleNamespace(fetchone=lambda: None)
+        def commit(self):
+            pass
+
+    def fake_query(record, symbol, trigger):
+        record.update(status='closed', execution_order_id='child-99', filled=0.5)
+        return {'id': 'algo-sl-1', 'symbol': symbol, 'status': 'closed', 'filled': None, 'info': {'algoId': 'algo-sl-1', 'actualOrderId': 'child-99'}}
+
+    fake_service = SimpleNamespace(
+        account_scope='scope-1',
+        config_id='cfg-1',
+        _market=lambda s: {'symbol': 'BTC/USDT:USDT', 'contractSize': 1.0},
+        _load=lambda sym, side: json.loads(json.dumps(plan)) if side == 'LONG' else None,
+        _query=fake_query,
+    )
+
+    monkeypatch.setattr('backend.database.get_db_conn', lambda: FakeConn())
+    monkeypatch.setattr('backend.utils.position_protection.PositionProtection', lambda mt: fake_service)
+
+    receipt = unified_dispatch._refresh_attached_operation(
+        'cfg-1', 'BTC/USDT:USDT', 'op-protect-1', {'status': 'submitted'},
+        native_intent={'expected_revision': 1},
+        market_tool=SimpleNamespace(config_id='cfg-1'),
+    )
+    assert receipt['status'] == 'completed'
+    assert receipt['order_ids'] == ['algo:algo-sl-1']

@@ -674,8 +674,10 @@ def _discover(service, symbol, requested_side):
             old_refs = set()
         # Batch new facts/links in one short local transaction. Existing source
         # and episode associations are immutable when an observation repeats.
+        pending_notifications = []
         with get_db_conn() as conn:
             lock_scope(conn, 'management-account', service.account_scope, symbol)
+            from backend.utils.execution_ledger import _collect_fill_events_from_rows
             for index, (fill, payload, role, link) in enumerate(observed_fills):
                 source = (json.loads(link['payload']).get('source') or 'agent') if link else 'external'
                 episode = old_episode if boundary is not None and index < boundary else plan['episode_id']
@@ -685,10 +687,21 @@ def _discover(service, symbol, requested_side):
                 if not existing_link:
                     conn.execute('INSERT INTO execution_order_links(account_scope,symbol,order_id,config_id,role,payload) VALUES(%s,%s,%s,%s,%s,%s)',
                                  (service.account_scope, symbol, str(fill['order_id']), service.config_id, role, json.dumps(metadata)))
-                    conn.execute('UPDATE execution_fills SET config_id=%s WHERE account_scope=%s AND symbol=%s AND order_id=%s',
-                                 (service.config_id, service.account_scope, symbol, str(fill['order_id'])))
+                    updated_rows = conn.execute(
+                        'UPDATE execution_fills SET config_id=%s WHERE account_scope=%s AND symbol=%s AND order_id=%s AND config_id IS DISTINCT FROM %s '
+                        'RETURNING trade_id, order_id, timestamp_ms, payload',
+                        (service.config_id, service.account_scope, symbol, str(fill['order_id']), service.config_id),
+                    ).fetchall()
+                    if updated_rows:
+                        pending_notifications.extend(_collect_fill_events_from_rows(
+                            service.config_id, symbol, role, metadata, updated_rows,
+                            source_name='position_management',
+                        ))
                 _facts(conn, service, symbol, 'trade:' + fill['trade_id'], {**payload, 'source': source})
             conn.commit()
+        if pending_notifications:
+            from backend.utils.execution_ledger import _dispatch_notifications
+            _dispatch_notifications(pending_notifications)
         from backend.utils.execution_history_work import request_history
         request_history(service.config_id, service.account_scope, symbol)
         management['unsupported_orders'] = {}
