@@ -1,13 +1,21 @@
 import React, { useMemo, useState } from 'react';
+import { LockOutlined } from '@ant-design/icons';
 import { Alert, Button, Card, Form, Input, Skeleton, Typography } from 'antd';
 import { usePreferences } from '../app/usePreferences';
 
 const { Title, Paragraph } = Typography;
 
-export default function AuthGate({ authenticated, loading, onLogin, children }) {
+export default function AuthGate({
+  authenticated,
+  loading,
+  onLogin,
+  inline = false,
+  moduleName = '',
+  children,
+}) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  const { t } = usePreferences();
+  const { locale, t } = usePreferences();
 
   const formInitialValues = useMemo(() => ({ password: '' }), []);
 
@@ -23,11 +31,13 @@ export default function AuthGate({ authenticated, loading, onLogin, children }) 
     }
   };
 
+  const screenClass = inline ? 'login-screen login-screen--inline' : 'login-screen';
+
   if (loading) {
     return (
-      <div className="login-screen">
+      <div className={screenClass}>
         <Card className="panel-card login-panel">
-          <Skeleton active paragraph={{ rows: 5 }} />
+          <Skeleton active paragraph={{ rows: 4 }} />
         </Card>
       </div>
     );
@@ -37,17 +47,26 @@ export default function AuthGate({ authenticated, loading, onLogin, children }) 
     return children;
   }
 
+  const description = moduleName
+    ? locale === 'zh'
+      ? `需要管理员登录以访问「${moduleName}」。`
+      : `Sign in as administrator to access ${moduleName}.`
+    : t('loginDescription');
+
   return (
-    <div className="login-screen">
+    <div className={screenClass}>
       <Card className="panel-card login-panel">
-        <Title level={2} style={{ marginTop: 0 }}>
-          {t('consoleHeadline')}
+        <Title level={4} style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+          <LockOutlined style={{ color: 'var(--accent)' }} />
+          <span>{moduleName || t('consoleHeadline')}</span>
         </Title>
-        <Paragraph type="secondary">{t('loginDescription')}</Paragraph>
-        {error ? <Alert style={{ marginBottom: 16 }} type="error" message={error} showIcon /> : null}
+        <Paragraph type="secondary" style={{ marginBottom: 16 }}>
+          {description}
+        </Paragraph>
+        {error ? <Alert style={{ marginBottom: 14 }} type="error" title={error} showIcon /> : null}
         <Form layout="vertical" initialValues={formInitialValues} onFinish={handleSubmit}>
           <Form.Item label={t('password')} name="password" rules={[{ required: true, message: t('password') }]}>
-            <Input.Password placeholder={t('adminPassword')} />
+            <Input.Password placeholder={t('adminPassword')} autoFocus />
           </Form.Item>
           <Button type="primary" htmlType="submit" block loading={submitting}>
             {t('login')}

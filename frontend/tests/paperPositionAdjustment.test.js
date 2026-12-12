@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { newPaperPositionOperationId, paperPositionIntent, paperPositionPayload } from '../src/lib/paperPositionAdjustment.js';
+import {
+  newPaperPositionOperationId,
+  paperPositionIntent,
+  paperPositionPayload,
+  parsePaperPositionRejection,
+  resolvePaperPositionPermissions,
+} from '../src/lib/paperPositionAdjustment.js';
 
 test('position adjustments reject fractional or out-of-range leverage and preserve explicit values', () => {
   for (const value of [null, '', 0, -1, 1.5, 126, Infinity]) {
@@ -34,4 +40,60 @@ test('new adjustment operation identities are unique and satisfy the API identif
   const second = newPaperPositionOperationId();
   assert.match(first, /^[a-zA-Z0-9_.:-]{8,160}$/);
   assert.notEqual(first, second);
+});
+
+test('position permissions strictly allow reduce_margin on restricted and deny writes on bankrupt or missing fields', () => {
+  const restricted = resolvePaperPositionPermissions({
+    account_status: 'restricted',
+    allowed_actions: ['close_long', 'reduce_margin', 'cancel_order', 'repay', 'receive_transfer'],
+  });
+  assert.equal(restricted.known, true);
+  assert.equal(restricted.canAdjust, true);
+  assert.deepEqual(restricted.allowed, ['reduce_margin']);
+  assert.equal(restricted.defaultAction, 'reduce_margin');
+
+  const bankrupt = resolvePaperPositionPermissions({
+    account_status: 'bankrupt',
+    allowed_actions: ['cancel_order', 'repay', 'receive_transfer', 'reset'],
+  });
+  assert.equal(bankrupt.known, true);
+  assert.equal(bankrupt.canAdjust, false);
+  assert.deepEqual(bankrupt.allowed, []);
+
+  const legacyMissing = resolvePaperPositionPermissions({ account_status: 'active' });
+  assert.equal(legacyMissing.known, false);
+  assert.equal(legacyMissing.canAdjust, false);
+
+  const unknownStatus = resolvePaperPositionPermissions({
+    account_status: 'frozen_legacy',
+    allowed_actions: ['reduce_margin'],
+  });
+  assert.equal(unknownStatus.known, false);
+  assert.equal(unknownStatus.canAdjust, false);
+});
+
+test('rejection parser preserves HTTP 400 detail verbatim and extracts top-level account state', () => {
+  const rejected = parsePaperPositionRejection({
+    message: 'Request failed with status code 400',
+    response: {
+      status: 400,
+      data: {
+        detail: '尚欠 7 USDT，可平仓、卖币或收款补足。',
+        error_code: 'paper_account_restricted',
+        account_status: 'restricted',
+        restriction_reason: 'interest_due',
+        interest_due: 7,
+        allowed_actions: ['close_long', 'reduce_margin'],
+      },
+    },
+  });
+  assert.equal(rejected.uncertain, false);
+  assert.equal(rejected.detail, '尚欠 7 USDT，可平仓、卖币或收款补足。');
+  assert.equal(rejected.errorCode, 'paper_account_restricted');
+  assert.equal(rejected.accountPatch.account_status, 'restricted');
+  assert.equal(rejected.accountPatch.interest_due, 7);
+
+  const serverErr = parsePaperPositionRejection({ message: 'Gateway timeout', response: { status: 504 } });
+  assert.equal(serverErr.uncertain, true);
+  assert.equal(serverErr.accountPatch, null);
 });
