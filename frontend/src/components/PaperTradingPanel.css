@@ -178,6 +178,7 @@
 .paper-metric {
   display: grid;
   gap: 4px;
+  min-width: 0;
   padding: 12px 14px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-panel);
@@ -198,6 +199,7 @@
   font-weight: 650;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .paper-metric-note {

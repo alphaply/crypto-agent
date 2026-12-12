@@ -270,8 +270,8 @@ export default function AccessibleConfigProvider({ theme, ...props }) {
     return {
       ...theme,
       token: {
-        ...theme?.token,
         ...preset.token,
+        ...theme?.token,
         motion: reducedMotion ? false : (theme?.token?.motion ?? true),
       },
       components: mergedComponents,

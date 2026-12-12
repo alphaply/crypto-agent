@@ -423,3 +423,13 @@ time {
     font-size: 19px;
   }
 }
+
+.ant-segmented {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ant-segmented::-webkit-scrollbar {
+  display: none;
+}

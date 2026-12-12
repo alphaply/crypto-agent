@@ -256,7 +256,7 @@ def prepare_order(conn, account, kind, symbol, action, order_type, quote, *, amo
     if time.time() - quote['observed_at'] > 15:
         raise PaperQuoteExpired('Paper execution quote expired')
     validate(kind, action, amount, quote_amount, margin_amount, close_all, leverage)
-    if not account['enabled'] or kind not in account['markets']:
+    if kind not in account['markets'] or (action in {'buy', 'open_long', 'open_short'} and not account['enabled']):
         raise ValueError('Paper account or requested market is disabled')
     if order_type not in {'limit', 'stop_loss', 'take_profit'}:
         raise ValueError('order_type must be limit, stop_loss or take_profit')

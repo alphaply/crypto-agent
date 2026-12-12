@@ -434,6 +434,16 @@ export default function PaperTradingPanel({
                 ) : null}
               </Space>
             </div>
+            {applicableRecovery.length > 0 ? (
+              <div className="paper-recovery-chips">
+                <span className="paper-cell-note">{label('可用路径：', 'Available actions:')}</span>
+                {applicableRecovery.map((code) => (
+                  <span key={code} className="paper-recovery-chip">
+                    {paperActionLabel(code, zh)}
+                  </span>
+                ))}
+              </div>
+            ) : null}
             <p className="paper-state-banner__note">
               {label(
                 '1) 下海重置仅由本人在 QQBot / MCP 发起，后台不提供管理员一键重置。2) 若收到他人转账自动冲抵欠息至 0 且净资产 > 0，账户将自动恢复为正常状态。',

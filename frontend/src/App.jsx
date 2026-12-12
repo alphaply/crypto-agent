@@ -119,8 +119,8 @@ export default function App() {
         <Route path="/public" element={<Navigate to="/" replace />} />
         <Route path="/console" element={<Navigate to="/settings" replace />} />
         <Route path="/console/agents" element={<RedirectPreserveQuery to="/agents" />} />
-        <Route path="/console/chat" element={<Navigate to="/chat" replace />} />
-        <Route path="/console/history" element={<Navigate to="/history" replace />} />
+        <Route path="/console/chat" element={<RedirectPreserveQuery to="/chat" />} />
+        <Route path="/console/history" element={<RedirectPreserveQuery to="/history" />} />
         <Route path="/console/config" element={<RedirectPreserveQuery to="/settings" />} />
 
         <Route element={<AppShell authenticated={authenticated} onLogout={handleLogout} />}>

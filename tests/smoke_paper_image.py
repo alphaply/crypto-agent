@@ -31,6 +31,10 @@ def rpc(name, args):
     result = request('/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': name, 'arguments': args}}, key['secret'], mcp=True)['result']
     assert not result.get('isError'), result
     if name == 'get_paper_history':
+        if len(result['content']) == 1:
+            parsed = json.loads(result['content'][0]['text'])
+            if isinstance(parsed, dict) and isinstance(parsed.get('result'), list):
+                return parsed['result']
         return [json.loads(block['text']) for block in result['content']]
     value = json.loads(result['content'][0]['text'])
     return value['result'] if isinstance(value, dict) and set(value) == {'result'} else value

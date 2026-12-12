@@ -39,6 +39,8 @@ const RESTRICTION_REASONS = {
 const valuationReasons = {
   excluded_venue: ['存在 Binance 范围以外的历史资产或委托。', 'Historical assets or orders are outside the Binance scope.'],
   unresolved_origin: ['部分资产或委托的来源尚未核实。', 'The origin of some assets or orders has not been verified.'],
+  missing_price_observation: ['缺少当前持仓的行情观察时间。', 'Missing price observation times for current holdings.'],
+  paper_upgrade_pending: ['账本升级尚未完成，估值暂不可用。', 'Account ledger upgrade is pending; valuation is unavailable.'],
   paper_capital_unverified: ['用于计算收益的本金尚未核实。', 'The capital used to calculate returns has not been verified.'],
   paper_performance_scan_incomplete: ['历史交易记录尚未扫描完毕。', 'The historical trade scan is not complete yet.'],
   paper_historical_performance_unverified: ['部分历史交易收益尚不能确认为 Binance 范围内的收益。', 'Some historical trading returns cannot be verified within the Binance scope.'],
@@ -119,10 +121,15 @@ export function filterApplicableRecoveryActions(account) {
   const hasAnySwap = positions.length > 0;
   const hasSpot = spot.length > 0;
   const hasDebt = Number(account.debt || 0) > 0;
+  const hasReservedSpot =
+    account.reserved_spot &&
+    typeof account.reserved_spot === 'object' &&
+    Object.values(account.reserved_spot).some((value) => Number(value || 0) > 0);
   const hasOpenOrders =
     (Array.isArray(account.open_orders) && account.open_orders.length > 0) ||
     Number(account.open_order_count || 0) > 0 ||
-    Number(account.reserved_cash || 0) > 0;
+    Number(account.reserved_cash || 0) > 0 ||
+    Boolean(hasReservedSpot);
 
   return account.recovery_actions.filter((code) => {
     if (code === 'close_long') return hasLong;

@@ -391,7 +391,7 @@ def _format_trading_context(result: dict) -> str:
             lines.append('下单口径: ' + str(rules['sizing_rules']))
         acct_caps = result.get('account_capabilities')
         if isinstance(acct_caps, dict):
-            lines.append(f"未清欠息 {acct_caps.get('interest_due')} USDT，可用动作 {', '.join(acct_caps.get('allowed_actions', []))}")
+            lines.append(f"未清欠息 {_fmt_num(acct_caps.get('interest_due', 0))} USDT，可用动作 {', '.join(acct_caps.get('allowed_actions', []))}")
             lines.append(
                 f"指定账户({acct_caps.get('user_id', '—')}): 状态 {_label_state(acct_caps.get('account_status'))} | "
                 f"默认杠杆 {_fmt_num(acct_caps.get('leverage'))}× | 市场 {','.join(acct_caps.get('markets') or [])} | "

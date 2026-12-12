@@ -271,6 +271,34 @@ export default function PaperDataPanel({ namespace, userId, revision, zh, maxLev
           type="info"
           showIcon
           title={label('当前明细范围不完整，仅展示本页已扫描记录', 'Partial scope: showing current scanned page only')}
+          description={
+            data?.summary ? (
+              <Space size={6} wrap>
+                <span className="tabular-num">
+                  {label(
+                    `本页账户 ${data.summary.account_count ?? 0}/${data.account_total ?? data.summary.account_count ?? 0}`,
+                    `Page accounts ${data.summary.account_count ?? 0}/${data.account_total ?? data.summary.account_count ?? 0}`,
+                  )}
+                </span>
+                <Tag color="green" className="tabular-num" style={{ margin: 0 }}>
+                  {label('正常 ', 'Active ')}
+                  {data.summary.active_accounts ?? '—'}
+                </Tag>
+                <Tag color="orange" className="tabular-num" style={{ margin: 0 }}>
+                  {label('欠息受限 ', 'Restricted ')}
+                  {data.summary.restricted_accounts ?? '—'}
+                </Tag>
+                <Tag color="red" className="tabular-num" style={{ margin: 0 }}>
+                  {label('破产 ', 'Bankrupt ')}
+                  {data.summary.bankrupt_accounts ?? '—'}
+                </Tag>
+                <Tag color={Number(data.summary.interest_due_total || 0) > 0 ? 'orange' : 'default'} className="tabular-num" style={{ margin: 0 }}>
+                  {label('本页欠息 ', 'Page interest due ')}
+                  {format(data.summary.interest_due_total)} USDT
+                </Tag>
+              </Space>
+            ) : null
+          }
         />
       ) : null}
       {incompleteAccounts > 0 || filteredResources > 0 ? (
@@ -438,7 +466,11 @@ export default function PaperDataPanel({ namespace, userId, revision, zh, maxLev
                 '仅纳入完整、可核验的交易收益；充值、借款与转账不计为盈利。',
                 'Only complete, verifiable trading returns. Funding, loans and transfers are not profit.',
               )}
-              {data?.unranked_count > 0 ? ` ${label('未参与排名：', 'Excluded: ')}${data.unranked_count}` : ''}
+              {(() => {
+                const unrankedCount =
+                  data?.rankings?.find((item) => item?.metric === 'return_pct')?.unranked_count ?? data?.unranked_count ?? 0;
+                return unrankedCount > 0 ? ` ${label('未参与排名：', 'Excluded: ')}${unrankedCount}` : '';
+              })()}
             </p>
             <Table
               {...tableProps}
@@ -497,6 +529,17 @@ export default function PaperDataPanel({ namespace, userId, revision, zh, maxLev
             {hasNext
               ? label('仅显示本页明细，上方统计已覆盖全部账户 · Binance 公开行情', 'Showing current page; statistics above cover all accounts')
               : label('Binance 公开行情 · 资金和撮合为模拟', 'Binance public quotes · simulated balances and execution')}
+            {!isPartialScope && data?.summary ? (
+              <>
+                {' · '}
+                <span className="tabular-num">
+                  {label(
+                    `本页 正常 ${data.summary.active_accounts ?? '—'} / 受限 ${data.summary.restricted_accounts ?? '—'} / 破产 ${data.summary.bankrupt_accounts ?? '—'} · 欠息 ${format(data.summary.interest_due_total)} USDT`,
+                    `Page active ${data.summary.active_accounts ?? '—'} / restricted ${data.summary.restricted_accounts ?? '—'} / bankrupt ${data.summary.bankrupt_accounts ?? '—'} · interest due ${format(data.summary.interest_due_total)} USDT`,
+                  )}
+                </span>
+              </>
+            ) : null}
           </span>
           {hasNext ? (
             <Button

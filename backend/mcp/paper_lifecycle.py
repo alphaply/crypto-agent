@@ -461,13 +461,13 @@ def clear_accounts(*, namespace: str | None = None, clear_call_logs: bool = Fals
     target_ns = paper.identity(namespace, 'namespace') if namespace else None
     tables = (
         'paper_accounts', 'paper_orders', 'paper_events', 'paper_operations',
-        'paper_active_instruments', 'paper_account_work',
         'paper_batches', 'paper_batch_children', 'paper_batch_status',
         'paper_receipt_revisions', 'paper_receipt_watch', 'paper_raw_versions',
         'paper_source_revisions', 'paper_resource_origins', 'paper_origin_scans',
         'paper_performance_events', 'paper_ranking_projection',
         'paper_interest_settlements', 'paper_transfers',
         'paper_statistics_accounts', 'paper_statistics_events', 'paper_statistics_cycles',
+        'paper_active_instruments', 'paper_account_work',
     )
     existing_accounts = []
     with store.connection() as conn:

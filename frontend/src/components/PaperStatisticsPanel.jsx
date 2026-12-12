@@ -23,6 +23,7 @@ const REASONS = {
   excluded_venue: ['部分持仓来源不在现有统计范围内', 'Some holding origins are outside the existing scope'],
   unresolved_origin: ['部分持仓来源无法核实', 'Some holding origins cannot be verified'],
   ledger_history_mismatch: ['历史记录与账户累计金额不一致，需补全证据', 'Historical records do not reconcile to account totals'],
+  paper_upgrade_pending: ['账本升级尚未完成，完整统计暂不可用', 'Account ledger upgrade is pending; full statistics unavailable'],
 };
 
 export default function PaperStatisticsPanel({ namespace, userId, revision, zh }) {
@@ -154,7 +155,13 @@ export default function PaperStatisticsPanel({ namespace, userId, revision, zh }
                 )}
               </div>
               <div className={`paper-metric-value${toneClass}`}>{format(val)}</div>
-              <div className="paper-metric-note">{isNullVal ? valuationUnknownText : note}</div>
+              <div className="paper-metric-note">
+                {isNullVal
+                  ? data?.status === 'processing'
+                    ? label('统计补算中', 'Rebuilding statistics')
+                    : valuationUnknownText
+                  : note}
+              </div>
             </div>
           );
         })}

@@ -95,7 +95,7 @@ export default function PaperPositionAdjustModal({
       shouldRefresh = true;
     } catch (err) {
       const rejected = parsePaperPositionRejection(err);
-      setError({ uncertain: rejected.uncertain, detail: rejected.detail });
+      setError({ uncertain: rejected.uncertain, detail: rejected.detail, errorCode: rejected.errorCode, action: effectiveAction });
       if (rejected.accountPatch) {
         setLiveState((prev) => ({ ...prev, ...rejected.accountPatch }));
         shouldRefresh = true;
@@ -148,7 +148,9 @@ export default function PaperPositionAdjustModal({
               disabled={!permissions.canAdjust || Boolean(parsed.error)}
               onClick={submit}
             >
-              {error ? label('重试此操作', 'Retry this action') : label('提交调整', 'Submit adjustment')}
+              {error && error.action === effectiveAction
+                ? label('重试此操作', 'Retry this action')
+                : label('提交调整', 'Submit adjustment')}
             </Button>
           </>
         )
@@ -314,6 +316,11 @@ export default function PaperPositionAdjustModal({
             description={
               <>
                 <p style={{ margin: 0 }}>{error.detail}</p>
+                {error.errorCode ? (
+                  <Tag color={error.uncertain ? 'orange' : 'red'} style={{ marginTop: 6 }}>
+                    {error.errorCode}
+                  </Tag>
+                ) : null}
                 {error.uncertain ? (
                   <span className="paper-cell-note">
                     {label(
