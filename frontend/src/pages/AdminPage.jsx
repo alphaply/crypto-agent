@@ -10,6 +10,7 @@ import PromptCodeEditor from '../components/PromptCodeEditor';
 import SpotSymbolPicker from '../components/SpotSymbolPicker';
 import MarketSymbolPicker from '../components/MarketSymbolPicker';
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Alert,
   Button,
@@ -38,13 +39,10 @@ import {
   message,
 } from 'antd';
 import {
-  ApiOutlined,
   AppstoreOutlined,
   ArrowDownOutlined,
   ArrowUpOutlined,
   BankOutlined,
-  BookOutlined,
-  ControlOutlined,
   CopyOutlined,
   DeleteOutlined,
   DownloadOutlined,
@@ -73,16 +71,7 @@ const { Title, Text } = Typography;
 const { useBreakpoint } = Grid;
 const ADMIN_TAB_STORAGE_KEY = 'crypto-agent-admin-active-tab';
 const ADMIN_TAB_KEYS = ['tasks', 'intelligence', 'providers', 'exchanges', 'mcp', 'paper', 'memory', 'runtime', 'logs', 'agent-runs', 'prompts', 'database', 'importexport'];
-const ADMIN_GROUP_TAB_MAP = {
-  core: ['tasks', 'providers', 'exchanges'],
-  integrations: ['intelligence', 'mcp', 'paper'],
-  strategy: ['prompts', 'memory'],
-  ops: ['runtime', 'agent-runs', 'logs', 'database', 'importexport'],
-};
-
-function findAdminGroupKey(tabKey) {
-  return Object.entries(ADMIN_GROUP_TAB_MAP).find(([, tabs]) => tabs.includes(tabKey))?.[0] || 'core';
-}
+const CONFIG_SAVE_TABS = new Set(['tasks', 'providers', 'exchanges', 'intelligence', 'runtime', 'memory']);
 
 const DEFAULT_STRATEGY_PROMPT = '请把以下单轮交易分析压缩为100–200字、最多4条短句的中文策略摘要。合并重复分析，保留趋势判断、关键价位、风险点、持仓/挂单意图、实际执行结果和下一步条件。不要为字数目标截断条件或结果。只输出摘要文本。\n\n内容：\n{content}';
 const DEFAULT_SHORT_MEMORY_PROMPT = '请将上一轮记忆、最近4小时含本轮的策略压缩摘要及旧版7天操作记录整理为一份纯文本摘要，不输出JSON、不另取新闻。目标300–500字，保留近期操作、策略思路、关键价位和教训，合并重复项，不硬截断。素材：\n{content}';
@@ -379,21 +368,18 @@ export default function AdminPage() {
   const { t, locale } = usePreferences();
   const screens = useBreakpoint();
   const isMobile = !screens.md;
-  const [activeAdminTab, setActiveAdminTab] = useState(() => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const queryTab = searchParams.get('tab');
+  const [storedAdminTab, setStoredAdminTab] = useState(() => {
     if (typeof window === 'undefined') return 'tasks';
     const saved = window.localStorage.getItem(ADMIN_TAB_STORAGE_KEY);
     return ADMIN_TAB_KEYS.includes(saved) ? saved : 'tasks';
   });
+  const activeAdminTab = queryTab && ADMIN_TAB_KEYS.includes(queryTab) ? queryTab : storedAdminTab;
   const [providerSubTab, setProviderSubTab] = useState('catalog');
   const [runtimeSubTab, setRuntimeSubTab] = useState('params');
   const [taskDrawerTab, setTaskDrawerTab] = useState('basic');
   const [providerDrawerTab, setProviderDrawerTab] = useState('connection');
-  const lastTabByGroupRef = useRef({
-    core: 'tasks',
-    integrations: 'intelligence',
-    strategy: 'prompts',
-    ops: 'runtime',
-  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -446,7 +432,7 @@ export default function AdminPage() {
   const [deletingTaskId, setDeletingTaskId] = useState(null);
   const deletingTaskRef = useRef(false);
   const [draggingTaskId, setDraggingTaskId] = useState('');
-  const [taskViewMode, setTaskViewMode] = useState('cards');
+  const [taskViewMode, setTaskViewMode] = useState('table');
   const [taskSearch, setTaskSearch] = useState('');
   const [taskModeFilter, setTaskModeFilter] = useState('__all__');
   const [taskStatusFilter, setTaskStatusFilter] = useState('__all__');
@@ -507,10 +493,20 @@ export default function AdminPage() {
     return () => window.clearTimeout(timer);
   }, [loadAll]);
 
-  useEffect(() => {
-    const normalized = ADMIN_TAB_KEYS.includes(activeAdminTab) ? activeAdminTab : 'runtime';
+  const handleSelectAdminTab = (nextKey) => {
+    const normalized = ADMIN_TAB_KEYS.includes(nextKey) ? nextKey : 'tasks';
+    setStoredAdminTab(normalized);
     window.localStorage.setItem(ADMIN_TAB_STORAGE_KEY, normalized);
-    lastTabByGroupRef.current[findAdminGroupKey(normalized)] = normalized;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set('tab', normalized);
+      return next;
+    }, { replace: true });
+  };
+
+  useEffect(() => {
+    const normalized = ADMIN_TAB_KEYS.includes(activeAdminTab) ? activeAdminTab : 'tasks';
+    window.localStorage.setItem(ADMIN_TAB_STORAGE_KEY, normalized);
   }, [activeAdminTab]);
 
   useEffect(() => {
@@ -706,7 +702,7 @@ export default function AdminPage() {
       || !Number.isInteger(rule.interval) || rule.interval < 15 || rule.interval > 1440
     ));
     if (invalidRule >= 0) {
-      setTaskDrawerTab('schedule');
+      setTaskDrawerTab('models');
       message.error(locale === 'zh'
         ? `请检查第 ${invalidRule + 1} 条时段的星期、时间及间隔；全天请填 00:00—24:00。`
         : `Check weekdays, times and interval in rule ${invalidRule + 1}; use 00:00–24:00 for a full day.`);
@@ -1413,10 +1409,6 @@ export default function AdminPage() {
 
   const allAgents = payload?.agents || [];
   const agentCount = allAgents.length;
-  const enabledAgentCount = allAgents.filter((agent) => agent.enabled).length;
-  const realAgentCount = allAgents.filter((agent) => agent.mode === 'REAL').length;
-  const spotAgentCount = allAgents.filter((agent) => agent.mode === 'SPOT_DCA').length;
-  const strategyAgentCount = allAgents.filter((agent) => agent.mode === 'STRATEGY').length;
   const providerCount = (payload?.llm_providers || []).length;
   const profileCount = (payload?.exchange_profiles || []).length;
   const promptFileCount = (payload?.prompts?.files || []).length;
@@ -1450,63 +1442,48 @@ export default function AdminPage() {
   const adminNavGroups = [
     {
       key: 'core',
-      icon: <AppstoreOutlined />,
-      label: locale === 'zh' ? '核心配置' : 'Core Setup',
-      hint: locale === 'zh' ? '任务 · 模型 · 账户' : 'Tasks · Models · Accounts',
+      label: locale === 'zh' ? '核心配置' : 'Core',
       items: [
-        { key: 'tasks', label: locale === 'zh' ? '任务与调度' : 'Tasks & Scheduling', count: payload ? agentCount : null },
-        { key: 'providers', label: locale === 'zh' ? '模型与价格' : 'Models & Pricing', count: payload ? providerCount : null },
+        { key: 'tasks', label: locale === 'zh' ? '交易任务' : 'Trading Tasks', count: payload ? agentCount : null },
+        { key: 'providers', label: locale === 'zh' ? '模型服务' : 'Models & Pricing', count: payload ? providerCount : null },
         { key: 'exchanges', label: locale === 'zh' ? '交易账户' : 'Trading Accounts', count: payload ? profileCount : null },
       ],
     },
     {
       key: 'integrations',
-      icon: <ApiOutlined />,
-      label: locale === 'zh' ? '情报与接入' : 'Intelligence & Integrations',
-      hint: locale === 'zh' ? '消息 · MCP · 模拟盘' : 'News · MCP · Paper',
+      label: locale === 'zh' ? '扩展与模拟' : 'Integrations',
       items: [
-        { key: 'intelligence', label: locale === 'zh' ? '消息聚合' : 'News Aggregation' },
-        { key: 'mcp', label: 'MCP' },
-        { key: 'paper', label: 'QQBot · Paper' },
+        { key: 'intelligence', label: locale === 'zh' ? '消息情报' : 'News & Intel' },
+        { key: 'mcp', label: locale === 'zh' ? 'MCP 接入' : 'MCP Hub' },
+        { key: 'paper', label: locale === 'zh' ? '模拟盘' : 'Paper Trading' },
       ],
     },
     {
       key: 'strategy',
-      icon: <BookOutlined />,
-      label: locale === 'zh' ? '策略与记忆' : 'Prompts & Memory',
-      hint: locale === 'zh' ? '提示词 · 规则 · 记忆' : 'Prompts · Rules · Memory',
+      label: locale === 'zh' ? '策略与记忆' : 'Strategy',
       items: [
-        { key: 'prompts', label: t('prompts'), count: payload ? promptFileCount : null },
-        { key: 'memory', label: t('memoryCenter') },
+        { key: 'prompts', label: locale === 'zh' ? 'Prompt 管理' : 'Prompts', count: payload ? promptFileCount : null },
+        { key: 'memory', label: locale === 'zh' ? '规则与记忆' : 'Rules & Memory' },
       ],
     },
     {
       key: 'ops',
-      icon: <ControlOutlined />,
-      label: locale === 'zh' ? '系统与运维' : 'System & Ops',
-      hint: locale === 'zh' ? '全局参数 · 日志 · 备份' : 'Runtime · Logs · Backup',
+      label: locale === 'zh' ? '系统运维' : 'Operations',
       items: [
-        { key: 'runtime', label: locale === 'zh' ? '全局参数与密钥' : 'Global Settings' },
-        { key: 'agent-runs', label: locale === 'zh' ? '运行监控' : 'Agent Runs' },
+        { key: 'runtime', label: locale === 'zh' ? '运行与通知' : 'Runtime & Alerts' },
+        { key: 'agent-runs', label: locale === 'zh' ? '运行记录' : 'Agent Runs' },
         { key: 'logs', label: locale === 'zh' ? '系统日志' : 'System Logs' },
-        { key: 'database', label: locale === 'zh' ? '数据库管理' : 'Database' },
-        { key: 'importexport', label: locale === 'zh' ? '备份与导入导出' : 'Import / Export' },
+        { key: 'database', label: locale === 'zh' ? '数据库' : 'Database' },
+        { key: 'importexport', label: locale === 'zh' ? '备份迁移' : 'Backup & Import' },
       ],
     },
   ];
-  const activeGroup = adminNavGroups.find((group) => group.items.some((item) => item.key === activeAdminTab)) || adminNavGroups[0];
-  const activeGroupTab = activeGroup.items.some((item) => item.key === activeAdminTab) ? activeAdminTab : activeGroup.items[0].key;
-  const selectAdminGroup = (groupKey) => {
-    const group = adminNavGroups.find((item) => item.key === groupKey);
-    if (!group || !group.items.length) return;
-    const preferred = lastTabByGroupRef.current[groupKey];
-    const nextTab = group.items.some((item) => item.key === preferred) ? preferred : group.items[0].key;
-    setActiveAdminTab(nextTab);
-  };
+  const allAdminNavItems = adminNavGroups.flatMap((group) => group.items);
+  const currentAdminNavItem = allAdminNavItems.find((item) => item.key === activeAdminTab) || allAdminNavItems[0];
 
   const renderActiveAdminPanel = () => {
     if (!payload) return null;
-    switch (activeGroupTab) {
+    switch (activeAdminTab) {
       case 'intelligence':
         return (
           <NewsSettingsPanel
@@ -1657,29 +1634,6 @@ export default function AdminPage() {
               </Button>
             }
           >
-            <div className="admin-kpi-strip" aria-label={locale === 'zh' ? '任务概览' : 'Tasks overview'}>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '运行中任务' : 'Active Tasks'}</span>
-                <strong className="admin-kpi-card__value is-success">{enabledAgentCount} / {agentCount}</strong>
-                <span className="admin-kpi-card__sub">{locale === 'zh' ? '暂停中的任务不会触发定时决策' : 'Paused tasks skip scheduled runs'}</span>
-              </div>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '实盘合约 (REAL)' : 'Live Futures (REAL)'}</span>
-                <strong className="admin-kpi-card__value">{realAgentCount}</strong>
-                <span className="admin-kpi-card__sub">{locale === 'zh' ? '真实交易所下单与风控' : 'Live exchange execution'}</span>
-              </div>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '现货定投 (SPOT_DCA)' : 'Spot DCA'}</span>
-                <strong className="admin-kpi-card__value is-accent">{spotAgentCount}</strong>
-                <span className="admin-kpi-card__sub">{locale === 'zh' ? '按预算分批买入现货标的' : 'Budgeted spot accumulation'}</span>
-              </div>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '策略模拟 (STRATEGY)' : 'Strategy Only'}</span>
-                <strong className="admin-kpi-card__value">{strategyAgentCount}</strong>
-                <span className="admin-kpi-card__sub">{locale === 'zh' ? '仅分析与记录，不真实下单' : 'Analysis only, no live orders'}</span>
-              </div>
-            </div>
-
             <div className="admin-toolbar">
               <div className="admin-toolbar__filters">
                 <Input
@@ -2036,13 +1990,6 @@ export default function AdminPage() {
                     title={t('llmProviders')}
                     extra={<Button type="primary" onClick={() => openAddProvider()}>{locale === 'zh' ? '新建服务端点 / 模型' : 'New endpoint / model'}</Button>}
                   >
-                    <div className="provider-overview" aria-label={locale === 'zh' ? '模型服务商概览' : 'Provider overview'}>
-                      <div className="provider-stat"><Text type="secondary">{locale === 'zh' ? '模型配置' : 'Models'}</Text><strong>{providerCatalog.stats.total}</strong></div>
-                      <div className="provider-stat"><Text type="secondary">API Base</Text><strong>{providerCatalog.stats.endpoints}</strong></div>
-                      <div className="provider-stat"><Text type="secondary">{locale === 'zh' ? '已配置密钥' : 'Keys configured'}</Text><strong>{providerCatalog.stats.configured}</strong></div>
-                      <div className="provider-stat"><Text type="secondary">{locale === 'zh' ? '任务正在使用' : 'Used by tasks'}</Text><strong>{providerCatalog.stats.assignedTasks}</strong></div>
-                    </div>
-
                     <div className="provider-filter-bar">
                       <Input
                         allowClear
@@ -2286,9 +2233,6 @@ export default function AdminPage() {
         );
       case 'exchanges': {
         const profiles = payload.exchange_profiles || [];
-        const swapCount = profiles.filter((p) => (p.market_type || 'swap') === 'swap').length;
-        const spotCount = profiles.filter((p) => p.market_type === 'spot').length;
-        const readyCount = profiles.filter((p) => Boolean(p.secrets?.api_key?.configured || p.secrets?.api_key?.value)).length;
         return (
           <Card
             className="panel-card"
@@ -2305,25 +2249,6 @@ export default function AdminPage() {
               </Button>
             }
           >
-            <div className="admin-kpi-strip" aria-label={locale === 'zh' ? '交易账户概览' : 'Exchange accounts overview'}>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '账户总数' : 'Total Accounts'}</span>
-                <strong className="admin-kpi-card__value">{profiles.length}</strong>
-              </div>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '密钥已就绪' : 'Keys Configured'}</span>
-                <strong className="admin-kpi-card__value is-success">{readyCount} / {profiles.length}</strong>
-              </div>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '永续合约账户' : 'Swap Accounts'}</span>
-                <strong className="admin-kpi-card__value">{swapCount}</strong>
-              </div>
-              <div className="admin-kpi-card">
-                <span className="admin-kpi-card__label">{locale === 'zh' ? '现货账户' : 'Spot Accounts'}</span>
-                <strong className="admin-kpi-card__value is-accent">{spotCount}</strong>
-              </div>
-            </div>
-
             {profiles.length ? (
               <div className="admin-profile-grid">
                 {profiles.map((record) => {
@@ -2395,9 +2320,9 @@ export default function AdminPage() {
         );
       }
       case 'mcp':
-        return <McpSettingsPanel profiles={persistedProfiles} onNavigateTab={setActiveAdminTab} />;
+        return <McpSettingsPanel profiles={persistedProfiles} onNavigateTab={handleSelectAdminTab} />;
       case 'paper':
-        return <McpSettingsPanel profiles={persistedProfiles} section="paper" onNavigateTab={setActiveAdminTab} />;
+        return <McpSettingsPanel profiles={persistedProfiles} section="paper" onNavigateTab={handleSelectAdminTab} />;
       case 'memory':
         return (
           <Card className="panel-card" title={t('memoryCenter')}>
@@ -2568,101 +2493,94 @@ export default function AdminPage() {
   };
 
   return (
-    <Space className="admin-page" direction="vertical" size="middle" style={{ width: '100%' }} inert={Boolean(deletingTaskId) || undefined}>
-      <div className="admin-shell-header">
-        <div className="admin-topbar">
-          <div className="admin-topbar__titles">
-            <div className="admin-topbar__heading-row">
-              <Title level={2} style={{ margin: 0 }}>{t('config')}</Title>
-              <span className="admin-topbar__eyebrow">{locale === 'zh' ? '后台控制台' : 'Admin Console'}</span>
+    <div className="admin-page" inert={Boolean(deletingTaskId) || undefined}>
+      <div className="settings-layout">
+        <aside className="settings-nav" aria-label={locale === 'zh' ? '系统设置导航' : 'Settings navigation'}>
+          {adminNavGroups.map((group) => (
+            <div key={group.key} className="settings-nav-group">
+              <div className="settings-nav-group__label">{group.label}</div>
+              {group.items.map((item) => {
+                const active = activeAdminTab === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`settings-nav-item${active ? ' is-active' : ''}`}
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => handleSelectAdminTab(item.key)}
+                  >
+                    <span className="settings-nav-item__label">{item.label}</span>
+                    {item.count != null ? <span className="settings-nav-item__count">{item.count}</span> : null}
+                  </button>
+                );
+              })}
             </div>
-            <Text type="secondary">
-              {locale === 'zh'
-                ? '按分类浏览任务、模型、情报与运维 · 修改自动保存，Prompt 需单独保存'
-                : 'Browse tasks, models, intelligence, and ops · Runtime changes autosave; save prompts separately'}
-            </Text>
-            {payload ? (
-              <div className="admin-topbar__quick-stats">
-                <span className={`admin-quick-chip ${enabledAgentCount > 0 ? 'admin-quick-chip--active' : ''}`}>
-                  {locale === 'zh' ? '运行中任务' : 'Active'} <strong>{enabledAgentCount}/{agentCount}</strong>
-                </span>
-                <span className="admin-quick-chip">
-                  {locale === 'zh' ? '模型' : 'Models'} <strong>{providerCount}</strong>
-                </span>
-                <span className="admin-quick-chip">
-                  {locale === 'zh' ? '交易账户' : 'Accounts'} <strong>{profileCount}</strong>
-                </span>
-              </div>
-            ) : null}
-          </div>
-          <Space size={8} wrap className="admin-topbar__actions">
-            <Tag color={saveState === 'failed' ? 'red' : saveState === 'saving' ? 'blue' : saveState === 'unsaved' ? 'gold' : saveState === 'saved' ? 'green' : 'default'}>
-              {locale === 'zh'
-                ? ({ failed: '保存失败', saving: '保存中…', unsaved: '待保存', saved: '已保存' }[saveState] || '自动保存')
-                : ({ failed: 'Save failed', saving: 'Saving…', unsaved: 'Unsaved', saved: 'Saved' }[saveState] || 'Auto save')}
-            </Tag>
-            <Button
-              type={saveState === 'unsaved' || saveState === 'failed' ? 'primary' : 'default'}
-              onClick={saveConfig}
-              loading={saving}
-              disabled={!payload || Boolean(deletingTaskId)}
-            >
-              {t('saveConfig')}
-            </Button>
-          </Space>
-        </div>
+          ))}
+        </aside>
 
-        <div className="admin-group-bar" role="tablist" aria-label={locale === 'zh' ? '配置分类' : 'Configuration categories'}>
-          {adminNavGroups.map((group) => {
-            const active = group.key === activeGroup.key;
-            return (
-              <button
-                key={group.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`admin-group-pill ${active ? 'is-active' : ''}`}
-                onClick={() => selectAdminGroup(group.key)}
-              >
-                <span className="admin-group-pill__icon" aria-hidden="true">{group.icon}</span>
-                <span className="admin-group-pill__body">
-                  <span className="admin-group-pill__title">{group.label}</span>
-                  <span className="admin-group-pill__hint">{group.hint}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {payload ? (
-          <Tabs
-            className="admin-subtabs"
-            activeKey={activeGroupTab}
-            onChange={setActiveAdminTab}
-            items={activeGroup.items.map((item) => ({
-              key: item.key,
-              label: (
-                <span className="admin-subtab-label">
-                  <span>{item.label}</span>
-                  {item.count != null ? <span className="admin-tab-count">{item.count}</span> : null}
-                </span>
-              ),
+        <div className="settings-main">
+          <Select
+            className="settings-mobile-nav"
+            aria-label={locale === 'zh' ? '切换设置项' : 'Select settings section'}
+            value={activeAdminTab}
+            onChange={handleSelectAdminTab}
+            options={adminNavGroups.map((group) => ({
+              label: group.label,
+              options: group.items.map((item) => ({
+                value: item.key,
+                label: item.count != null ? `${item.label} (${item.count})` : item.label,
+              })),
             }))}
           />
-        ) : null}
-      </div>
 
-      {error ? <Alert type="error" message={error} showIcon closable onClose={() => setError('')} /> : null}
+          <div className="settings-topbar">
+            <h1 className="settings-topbar__title">{currentAdminNavItem.label}</h1>
+            {CONFIG_SAVE_TABS.has(activeAdminTab) ? (
+              <Space size={8}>
+                <Tag
+                  color={
+                    saveState === 'failed'
+                      ? 'red'
+                      : saveState === 'saving'
+                        ? 'blue'
+                        : saveState === 'unsaved'
+                          ? 'gold'
+                          : saveState === 'saved'
+                            ? 'green'
+                            : 'default'
+                  }
+                  style={{ margin: 0 }}
+                >
+                  {locale === 'zh'
+                    ? ({ failed: '保存失败', saving: '保存中…', unsaved: '待保存', saved: '已保存' }[saveState] || '自动保存')
+                    : ({ failed: 'Save failed', saving: 'Saving…', unsaved: 'Unsaved', saved: 'Saved' }[saveState] || 'Auto save')}
+                </Tag>
+                <Button
+                  size="small"
+                  type={saveState === 'unsaved' || saveState === 'failed' ? 'primary' : 'default'}
+                  onClick={saveConfig}
+                  loading={saving}
+                  disabled={!payload || Boolean(deletingTaskId)}
+                >
+                  {t('saveConfig')}
+                </Button>
+              </Space>
+            ) : null}
+          </div>
 
-      {loading ? (
-        <Card className="panel-card loading-card"><Spin /></Card>
-      ) : payload ? (
-        <div className="admin-content-stage">
-          <Suspense fallback={<Card className="panel-card loading-card"><Spin /></Card>}>
-            {renderActiveAdminPanel()}
-          </Suspense>
+          {error ? <Alert type="error" title={error} showIcon closable onClose={() => setError('')} /> : null}
+
+          {loading ? (
+            <Card className="panel-card loading-card"><Spin /></Card>
+          ) : payload ? (
+            <div className="admin-content-stage">
+              <Suspense fallback={<Card className="panel-card loading-card"><Spin /></Card>}>
+                {renderActiveAdminPanel()}
+              </Suspense>
+            </div>
+          ) : null}
         </div>
-      ) : null}
+      </div>
 
       {/* Task (Agent) Drawer */}
       <Drawer
@@ -2702,7 +2620,7 @@ export default function AdminPage() {
               items={[
                 {
                   key: 'basic',
-                  label: locale === 'zh' ? '基础与标的' : 'Basic & Markets',
+                  label: locale === 'zh' ? '基础与交易' : 'Basic & Trading',
                   children: (
                     <div className="admin-drawer-sections">
                       <div className="admin-form-section">
@@ -2809,31 +2727,55 @@ export default function AdminPage() {
                               {' '}{locale === 'zh' ? '已有持仓、挂单或待核验操作时，需先处理完毕才能切换。' : 'Close positions and resolve outstanding orders before switching modes.'}
                             </Text>
                           </div>
+                          <div className="form-field">
+                            <label>Leverage</label>
+                            <InputNumber min={1} value={editingTask.leverage ?? 1} onChange={(v) => updateEditingTask('leverage', v ?? 1)} style={{ width: '100%' }} />
+                          </div>
                         </div>
                       )}
+                    </div>
+                  ),
+                },
+                {
+                  key: 'models',
+                  label: locale === 'zh' ? '模型与调度' : 'Models & Schedule',
+                  children: (
+                    <div className="admin-drawer-sections">
+                      <div className="admin-form-section">
+                        <div className="admin-form-section__head">
+                          <div className="admin-form-section__title">
+                            <strong>{t('primaryDecisionModel')}</strong>
+                          </div>
+                        </div>
+                        <div className="field-grid">
+                          <div className="form-field field-span-2">
+                            <label>{t('selectProvider')} *</label>
+                            <ProviderSelect providers={payload.llm_providers} value={editingTask.llm_provider_id} onChange={(v) => updateEditingTask('llm_provider_id', v)} allowEmpty />
+                          </div>
+                          {(() => {
+                            const info = getProviderInfo(editingTask.llm_provider_id);
+                            if (!info) return null;
+                            return (
+                              <>
+                                <div className="form-field"><label>Model</label><Input value={info.model} disabled /></div>
+                                <div className="form-field"><label>Temperature</label><InputNumber value={info.temperature} disabled style={{ width: '100%' }} /></div>
+                                <div className="form-field field-span-2"><label>API Base</label><Input value={info.api_base} disabled /></div>
+                              </>
+                            );
+                          })()}
+                        </div>
+                      </div>
 
                       <div className="admin-form-section">
                         <div className="admin-form-section__head">
                           <div className="admin-form-section__title">
-                            <strong>{locale === 'zh' ? '策略提示词与行情输入' : 'Prompt & Market Input'}</strong>
-                            <span>{locale === 'zh' ? '选择任务使用的提示词模板及 K 线分析周期。' : 'Select the prompt template and candlestick timeframes fed into each run.'}</span>
+                            <strong>{locale === 'zh' ? '运行频率与调度' : 'Execution Cadence & Schedule'}</strong>
                           </div>
                         </div>
                         <div className="field-grid">
                           <div className="form-field">
-                            <label>Prompt File</label>
-                            <Select
-                              aria-label="Prompt File"
-                              value={editingTask.prompt_file || ''}
-                              options={[
-                                { label: locale === 'zh' ? '内置默认（随版本更新）' : 'Built-in default (updated with releases)', value: '' },
-                                ...(payload.options?.prompt_files || []).filter(Boolean).map((v) => ({ label: v, value: v })),
-                              ]}
-                              onChange={(v) => updateEditingTask('prompt_file', v || '')}
-                              allowClear
-                              style={{ width: '100%' }}
-                            />
-                            <Text type="secondary">{locale === 'zh' ? '内置默认随版本升级更新；自定义文件保留原有内容。' : 'The built-in default updates with releases; custom files retain their content.'}</Text>
+                            <label>{locale === 'zh' ? '默认运行间隔（分钟）' : 'Default interval (minutes)'}</label>
+                            <InputNumber min={15} max={1440} precision={0} value={editingTask.run_interval ?? 60} onChange={(v) => updateEditingTask('run_interval', v ?? 60)} style={{ width: '100%' }} />
                           </div>
                           {taskMode !== 'SPOT_DCA' && (
                             <div className="form-field">
@@ -2849,7 +2791,6 @@ export default function AdminPage() {
                                   if (v === 'hourly') updateEditingTask('market_timeframes', ['1h', '4h', '1d']);
                                 }}
                               />
-                              <Text type="secondary">{locale === 'zh' ? '1h 预设各周期计算 600 根历史，仅展示最近 24 / 12 / 7 根已收盘 K 线。' : 'Hourly preset computes indicators from 600 bars per timeframe and displays 24 / 12 / 7 closed bars.'}</Text>
                             </div>
                           )}
                           <div className="form-field field-span-2">
@@ -2861,36 +2802,7 @@ export default function AdminPage() {
                               onChange={(values) => updateEditingTask('market_timeframes', values.length ? values : [...taskDefaultTimeframes])}
                               style={{ width: '100%' }}
                             />
-                            {taskMode === 'SPOT_DCA' && <Text type="secondary">{locale === 'zh' ? '现货默认使用 4h、日线和周线，可按任务覆盖；此处只设置分析周期，定投运行时间在「调度与仓位」标签页配置。' : 'Spot defaults to 4h, daily and weekly analysis. Override per task; execution timing is configured in Schedule & Sizing.'}</Text>}
                           </div>
-                        </div>
-                      </div>
-                    </div>
-                  ),
-                },
-                {
-                  key: 'schedule',
-                  label: locale === 'zh' ? '调度与仓位' : 'Schedule & Sizing',
-                  children: (
-                    <div className="admin-drawer-sections">
-                      <div className="admin-form-section">
-                        <div className="admin-form-section__head">
-                          <div className="admin-form-section__title">
-                            <strong>{locale === 'zh' ? '运行频率与仓位参数' : 'Execution Cadence & Sizing'}</strong>
-                            <span>{taskMode === 'SPOT_DCA' ? (locale === 'zh' ? '配置每次定投额度、累计上限与定时计划。' : 'Configure per-run allowance, lifetime cap, and DCA timing.') : (locale === 'zh' ? '设置默认执行间隔、合约杠杆倍数及自定义运行时间段。' : 'Set default run interval, leverage, and custom schedule windows.')}</span>
-                          </div>
-                        </div>
-                        <div className="field-grid">
-                          <div className="form-field">
-                            <label>{locale === 'zh' ? '默认运行间隔（分钟）' : 'Default interval (minutes)'}</label>
-                            <InputNumber min={15} max={1440} precision={0} value={editingTask.run_interval ?? 60} onChange={(v) => updateEditingTask('run_interval', v ?? 60)} style={{ width: '100%' }} />
-                          </div>
-                          {(taskMode === 'REAL' || taskMode === 'STRATEGY') && (
-                            <div className="form-field">
-                              <label>Leverage</label>
-                              <InputNumber min={1} value={editingTask.leverage ?? 1} onChange={(v) => updateEditingTask('leverage', v ?? 1)} style={{ width: '100%' }} />
-                            </div>
-                          )}
                           {(taskMode === 'REAL' || taskMode === 'STRATEGY') && (
                             <RunScheduleEditor
                               value={editingTask.run_schedule || []}
@@ -2901,259 +2813,207 @@ export default function AdminPage() {
                           {taskMode === 'SPOT_DCA' && (
                             <>
                               <div className="form-field field-span-2">
-                                <Alert type="info" showIcon message={locale === 'zh' ? '组合共用一份定投预算' : 'One shared portfolio budget'} description={locale === 'zh' ? 'DCA Amount 是每次计划运行整个任务可用的额度，多个标的共享，由 Agent 分配；不会按标的数量倍增。多标的任务不支持统一填写历史持仓数量或成本，余额与成交按各标的读取。' : 'DCA Amount is the total allowance per run, shared across all symbols and allocated by the agent. It is not multiplied by symbol count. Multi-symbol tasks read balances and fills per symbol; legacy initial quantity/cost fields are unavailable.'} />
+                                <Alert type="info" showIcon title={locale === 'zh' ? '组合共用一份定投预算' : 'One shared portfolio budget'} description={locale === 'zh' ? 'DCA Amount 是每次计划运行整个任务可用的额度，多个标的共享，由 Agent 分配。' : 'DCA Amount is the total allowance per run, shared across all symbols.'} />
                               </div>
                               <div className="form-field">
-                                <label>{locale === 'zh' ? '每次运行组合额度（DCA Amount）' : 'Portfolio allowance per run (DCA Amount)'}</label>
+                                <label>{locale === 'zh' ? '每次运行组合额度（DCA Amount）' : 'Portfolio allowance per run'}</label>
                                 <InputNumber min={0} value={editingTask.dca_amount ?? 0} onChange={(v) => updateEditingTask('dca_amount', v ?? 0)} style={{ width: '100%' }} />
                               </div>
                               <div className="form-field">
                                 <label>{locale === 'zh' ? '任务累计预算（可选）' : 'Lifetime task budget (optional)'}</label>
-                                <InputNumber min={0} value={editingTask.dca_budget ?? null} onChange={(v) => updateEditingTask('dca_budget', v)} style={{ width: '100%' }} placeholder={locale === 'zh' ? '留空不设累计上限' : 'Leave empty for no lifetime cap'} />
-                                <Text type="secondary">{locale === 'zh' ? '所有标的累计买入共用此额度，计价币与现货标的一致。' : 'A shared cap on cumulative buys across all symbols, in their quote currency.'}</Text>
+                                <InputNumber min={0} value={editingTask.dca_budget ?? null} onChange={(v) => updateEditingTask('dca_budget', v)} style={{ width: '100%' }} placeholder={locale === 'zh' ? '留空不设累计上限' : 'Leave empty for no cap'} />
                               </div>
                               <div className="form-field field-span-2"><SpotScheduleEditor config={editingTask} onChange={(value) => updateEditingTask('dca_schedule', value)} /></div>
                             </>
                           )}
                         </div>
                       </div>
-
-                      {taskMode === 'SPOT_DCA' && (
-                        <div className="admin-form-section admin-form-section--subtle">
-                          <div className="admin-form-section__head">
-                            <div className="admin-form-section__title">
-                              <strong>{locale === 'zh' ? '历史初始持仓（旧版单标的字段）' : 'Legacy Initial Holdings'}</strong>
-                              <span>{locale === 'zh' ? '下面的旧初始字段表示启用任务前的持仓，会加上任务的全部历史买入。若要校准现在的总持仓和均价，请在现货看板点击「修改持仓成本」；每个币种可分别修改，保存后只累加新增买入。' : 'The legacy initial fields below represent holdings before this task started and are added to all historical buys. To adjust current total holdings and average cost, use Adjust holdings on the spot dashboard for each asset; only subsequent buys are then added.'}</span>
-                            </div>
-                          </div>
-                          <div className="field-grid">
-                            <div className="form-field">
-                              <label>Initial Qty</label>
-                              <InputNumber min={0} value={editingTask.initial_qty ?? 0} onChange={(v) => updateEditingTask('initial_qty', v ?? 0)} style={{ width: '100%' }} disabled={multiSpotTask} />
-                            </div>
-                            <div className="form-field">
-                              <label>Manual Avg Cost</label>
-                              <InputNumber min={0} value={editingTask.manual_avg_cost ?? 0} onChange={(v) => updateEditingTask('manual_avg_cost', v ?? 0)} style={{ width: '100%' }} disabled={multiSpotTask} />
-                            </div>
-                            <div className="form-field">
-                              <label>Initial Cost</label>
-                              <InputNumber min={0} value={editingTask.initial_cost ?? 0} onChange={(v) => updateEditingTask('initial_cost', v ?? 0)} style={{ width: '100%' }} disabled={multiSpotTask || (Number(editingTask.initial_qty || 0) > 0 && Number(editingTask.manual_avg_cost || 0) > 0)} />
-                            </div>
-                          </div>
-                        </div>
-                      )}
                     </div>
                   ),
                 },
                 {
-                  key: 'models',
-                  label: locale === 'zh' ? '决策与复盘模型' : 'Models & Fallbacks',
+                  key: 'advanced',
+                  label: locale === 'zh' ? '高级与提示词' : 'Advanced & Prompts',
                   children: (
-                    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                      <Card size="small" title={t('primaryDecisionModel')} type="inner">
+                    <div className="admin-drawer-sections">
+                      <div className="admin-form-section">
                         <div className="field-grid">
-                          <div className="form-field field-span-2">
-                            <label>{t('selectProvider')} *</label>
-                            <ProviderSelect providers={payload.llm_providers} value={editingTask.llm_provider_id} onChange={(v) => updateEditingTask('llm_provider_id', v)} allowEmpty />
+                          <div className="form-field">
+                            <label>Prompt File</label>
+                            <Select
+                              aria-label="Prompt File"
+                              value={editingTask.prompt_file || ''}
+                              options={[
+                                { label: locale === 'zh' ? '内置默认（随版本更新）' : 'Built-in default (updated with releases)', value: '' },
+                                ...(payload.options?.prompt_files || []).filter(Boolean).map((v) => ({ label: v, value: v })),
+                              ]}
+                              onChange={(v) => updateEditingTask('prompt_file', v || '')}
+                              allowClear
+                              style={{ width: '100%' }}
+                            />
                           </div>
-                          {(() => {
-                            const info = getProviderInfo(editingTask.llm_provider_id);
-                            if (!info) return null;
-                            return (
-                              <>
-                                <div className="form-field"><label>Model</label><Input value={info.model} disabled /></div>
-                                <div className="form-field"><label>Temperature</label><InputNumber value={info.temperature} disabled style={{ width: '100%' }} /></div>
-                                <div className="form-field"><label>{locale === 'zh' ? '提示词角色' : 'Prompt role'}</label><Input value={info.system_prompt_role === 'user' ? (locale === 'zh' ? '用户消息' : 'User message') : 'System message'} disabled /></div>
-                                <div className="form-field"><label>{locale === 'zh' ? '任务提示词角色' : 'Task prompt role'}</label><Select value={editingTask.system_prompt_role || info.system_prompt_role || 'system'} options={[{ value: 'system', label: 'System message' }, { value: 'user', label: 'User message (compatibility)' }]} onChange={(value) => updateEditingTask('system_prompt_role', value)} /></div>
-                                <div className="form-field field-span-2"><label>API Base</label><Input value={info.api_base} disabled /></div>
-                              </>
-                            );
-                          })()}
-                        </div>
-                      </Card>
-
-                      <Card
-                        size="small"
-                        title={
-                          <Space>
-                            <span>{t('fallbackModels')}</span>
-                            <Tag color="cyan">{(editingTask.fallback_llm_provider_ids || []).length} {locale === 'zh' ? '级兜底' : 'fallbacks'}</Tag>
-                          </Space>
-                        }
-                        extra={
-                          <Button
-                            type="dashed"
-                            size="small"
-                            icon={<PlusOutlined />}
-                            onClick={() => {
-                              const current = editingTask.fallback_llm_provider_ids || [];
-                              updateEditingTask('fallback_llm_provider_ids', [...current, '']);
-                            }}
-                          >
-                            {t('addFallbackModel')}
-                          </Button>
-                        }
-                        type="inner"
-                      >
-                        <Alert
-                          type="info"
-                          showIcon
-                          style={{ marginBottom: 16 }}
-                          message={t('fallbackChainTip')}
-                        />
-
-                        {!(editingTask.fallback_llm_provider_ids || []).length ? (
-                          <Empty
-                            image={Empty.PRESENTED_IMAGE_SIMPLE}
-                            description={t('noFallbackModels')}
-                          >
-                            <Button
-                              type="primary"
-                              size="small"
-                              icon={<PlusOutlined />}
-                              onClick={() => {
-                                updateEditingTask('fallback_llm_provider_ids', ['']);
-                              }}
-                            >
-                              {t('addFallbackModel')}
-                            </Button>
-                          </Empty>
-                        ) : (
-                          <div className="fallback-chain-list">
-                            {(editingTask.fallback_llm_provider_ids || []).map((fbId, idx) => {
-                              const info = getProviderInfo(fbId);
-                              return (
-                                <div key={`fallback-${idx}`} style={{ marginBottom: 12 }}>
-                                  <div style={{ textAlign: 'center', margin: '4px 0 8px', color: '#1890ff', fontSize: 12 }}>
-                                    ↓ {t('fallbackOnError')}（{t('fallbackStep')}{idx + 1}）
-                                  </div>
-                                  <Card
-                                    size="small"
-                                    style={{ background: 'var(--ant-color-bg-container, #fafafa)', border: '1px solid var(--ant-color-border-secondary, #e8e8e8)' }}
-                                    title={
-                                      <Space>
-                                        <Tag color="blue">{t('fallbackStep')}{idx + 1}</Tag>
-                                        <span>{info ? (info.name || info.model) : (locale === 'zh' ? '请选择兜底服务商' : 'Select fallback provider')}</span>
-                                      </Space>
-                                    }
-                                    extra={
-                                      <Space size="small">
-                                        <Button
-                                          size="small"
-                                          icon={<ArrowUpOutlined />}
-                                          disabled={idx === 0}
-                                          onClick={() => {
-                                            const list = [...(editingTask.fallback_llm_provider_ids || [])];
-                                            const temp = list[idx - 1];
-                                            list[idx - 1] = list[idx];
-                                            list[idx] = temp;
-                                            updateEditingTask('fallback_llm_provider_ids', list);
-                                          }}
-                                        />
-                                        <Button
-                                          size="small"
-                                          icon={<ArrowDownOutlined />}
-                                          disabled={idx === (editingTask.fallback_llm_provider_ids || []).length - 1}
-                                          onClick={() => {
-                                            const list = [...(editingTask.fallback_llm_provider_ids || [])];
-                                            const temp = list[idx + 1];
-                                            list[idx + 1] = list[idx];
-                                            list[idx] = temp;
-                                            updateEditingTask('fallback_llm_provider_ids', list);
-                                          }}
-                                        />
-                                        <Button
-                                          size="small"
-                                          danger
-                                          icon={<DeleteOutlined />}
-                                          onClick={() => {
-                                            const list = [...(editingTask.fallback_llm_provider_ids || [])];
-                                            list.splice(idx, 1);
-                                            updateEditingTask('fallback_llm_provider_ids', list);
-                                          }}
-                                        />
-                                      </Space>
-                                    }
-                                  >
-                                    <div className="field-grid">
-                                      <div className="form-field field-span-2">
-                                        <label>{t('selectProvider')}</label>
-                                        <ProviderSelect
-                                          providers={payload.llm_providers}
-                                          value={fbId}
-                                          onChange={(val) => {
-                                            const list = [...(editingTask.fallback_llm_provider_ids || [])];
-                                            list[idx] = val;
-                                            updateEditingTask('fallback_llm_provider_ids', list);
-                                          }}
-                                          allowEmpty
-                                        />
-                                      </div>
-                                      {info && (
-                                        <>
-                                          <div className="form-field"><label>Model</label><Input value={info.model} disabled /></div>
-                                          <div className="form-field"><label>Temperature</label><InputNumber value={info.temperature} disabled style={{ width: '100%' }} /></div>
-                                          <div className="form-field field-span-2"><label>API Base</label><Input value={info.api_base} disabled /></div>
-                                        </>
-                                      )}
-                                    </div>
-                                  </Card>
-                                </div>
-                              );
-                            })}
+                          <div className="form-field">
+                            <label>{locale === 'zh' ? '任务提示词角色' : 'Task prompt role'}</label>
+                            <Select
+                              value={editingTask.system_prompt_role || getProviderInfo(editingTask.llm_provider_id)?.system_prompt_role || 'system'}
+                              options={[
+                                { value: 'system', label: 'System message' },
+                                { value: 'user', label: 'User message (compatibility)' },
+                              ]}
+                              onChange={(value) => updateEditingTask('system_prompt_role', value)}
+                            />
                           </div>
-                        )}
-                      </Card>
-
-                      <Card size="small" title={locale === 'zh' ? '复盘与归档模型' : 'Review and archive model'} type="inner">
-                        <div className="field-grid">
                           <div className="form-field field-span-2">
-                            <label>{t('selectProvider')}</label>
+                            <label>{locale === 'zh' ? '复盘与归档模型' : 'Review & archive model'}</label>
                             <ProviderSelect providers={payload.llm_providers} value={editingTask.summarizer_provider_id} onChange={(v) => updateEditingTask('summarizer_provider_id', v)} allowEmpty />
                           </div>
-                          {(() => {
-                            const info = getProviderInfo(editingTask.summarizer_provider_id);
-                            if (!info) return null;
-                            return (
-                              <>
-                                <div className="form-field"><label>Model</label><Input value={info.model} disabled /></div>
-                                <div className="form-field"><label>Temperature</label><InputNumber value={info.temperature} disabled style={{ width: '100%' }} /></div>
-                                <div className="form-field field-span-2"><label>API Base</label><Input value={info.api_base} disabled /></div>
-                              </>
-                            );
-                          })()}
                         </div>
-                      </Card>
-                    </Space>
-                  ),
-                },
-                {
-                  key: 'memoryPrompts',
-                  label: locale === 'zh' ? '摘要与记忆 Prompt' : 'Summary Prompts',
-                  children: (
-                    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-                      <Alert type="info" showIcon title={locale === 'zh' ? '每轮交易结束由配置的摘要模型压缩策略，模型返回内容完整保存。' : 'Each trading round uses the configured summarizer to compress the strategy and saves its complete response.'} description={locale === 'zh' ? '单轮策略压缩使用下方 Prompt 和任务摘要模型（如 DeepSeek）；原始分析另行保留。每次运行后，短期记忆结合前 4 小时摘要、当前摘要和现有记忆更新，并维护未锁定规则。' : 'Per-round strategy compression uses the prompt below and the task summarizer, such as DeepSeek; the original analysis is retained separately. After each run, short memory incorporates the prior four hours, the current summary and existing memory, and reviews unlocked rules.'} />
-                      <div className="form-field">
-                        <label>{t('strategyPrompt')}</label>
-                        <Text type="secondary">{locale === 'zh' ? '每轮生成策略摘要时使用。模型归纳压缩后，系统不再按字符数裁切输出；调用失败会明确标记并保留原始记录。' : 'Used for each strategy summary. The model compresses the analysis; its output is saved without character cuts. A failed call is marked explicitly and preserves the original record.'}</Text>
-                        <PromptEditor
-                          value={editingTask.strategy_prompt || editingTask.summarizer?.strategy_prompt || ''}
-                          onChange={(v) => { updateEditingTask('strategy_prompt', v); updateEditingTaskSummarizer('strategy_prompt', v); }}
-                          placeholder={DEFAULT_STRATEGY_PROMPT}
-                        />
-                        <PromptVarHints content={editingTask.strategy_prompt || editingTask.summarizer?.strategy_prompt || ''} vars={SUMMARIZER_PROMPT_VARS} locale={locale} />
                       </div>
-                      <div className="form-field">
-                        <label>{t('shortMemoryPrompt')}</label>
-                        <Text type="secondary">{locale === 'zh' ? '仅整理短期动态 memory，正常一次模型调用，不调用规则工具、不自动维护 rule。这里补充记忆整理偏好。' : 'Consolidates short-term memory in one normal model call. Rule tools and automatic rule maintenance are disabled. Add your memory preferences here.'}</Text>
-                        <PromptEditor
-                          value={editingTask.short_memory_prompt || editingTask.summarizer?.short_memory_prompt || ''}
-                          onChange={(v) => { updateEditingTask('short_memory_prompt', v); updateEditingTaskSummarizer('short_memory_prompt', v); }}
-                          placeholder={DEFAULT_SHORT_MEMORY_PROMPT}
-                        />
-                        <PromptVarHints content={editingTask.short_memory_prompt || editingTask.summarizer?.short_memory_prompt || ''} vars={SUMMARIZER_PROMPT_VARS} locale={locale} />
-                      </div>
-                    </Space>
+
+                      <Collapse
+                        size="small"
+                        defaultActiveKey={(editingTask.fallback_llm_provider_ids || []).length ? ['fallbacks'] : []}
+                        items={[
+                          {
+                            key: 'fallbacks',
+                            label: (
+                              <Space size={6}>
+                                <span>{t('fallbackModels')}</span>
+                                <Tag color="cyan" style={{ margin: 0 }}>
+                                  {(editingTask.fallback_llm_provider_ids || []).length}
+                                </Tag>
+                              </Space>
+                            ),
+                            children: (
+                              <Space direction="vertical" size="small" style={{ width: '100%' }}>
+                                <Text type="secondary" style={{ fontSize: 12 }}>{t('fallbackChainTip')}</Text>
+                                <Button
+                                  type="dashed"
+                                  size="small"
+                                  icon={<PlusOutlined />}
+                                  onClick={() => {
+                                    const current = editingTask.fallback_llm_provider_ids || [];
+                                    updateEditingTask('fallback_llm_provider_ids', [...current, '']);
+                                  }}
+                                >
+                                  {t('addFallbackModel')}
+                                </Button>
+                                {(editingTask.fallback_llm_provider_ids || []).map((fbId, idx) => {
+                                  const info = getProviderInfo(fbId);
+                                  return (
+                                    <Card
+                                      key={`fallback-${idx}`}
+                                      size="small"
+                                      title={
+                                        <Space size={6}>
+                                          <Tag color="blue">{t('fallbackStep')}{idx + 1}</Tag>
+                                          <span>{info ? (info.name || info.model) : (locale === 'zh' ? '选择兜底模型' : 'Select fallback')}</span>
+                                        </Space>
+                                      }
+                                      extra={
+                                        <Space size={4}>
+                                          <Button
+                                            size="small"
+                                            icon={<ArrowUpOutlined />}
+                                            disabled={idx === 0}
+                                            onClick={() => {
+                                              const list = [...(editingTask.fallback_llm_provider_ids || [])];
+                                              [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
+                                              updateEditingTask('fallback_llm_provider_ids', list);
+                                            }}
+                                          />
+                                          <Button
+                                            size="small"
+                                            icon={<ArrowDownOutlined />}
+                                            disabled={idx === (editingTask.fallback_llm_provider_ids || []).length - 1}
+                                            onClick={() => {
+                                              const list = [...(editingTask.fallback_llm_provider_ids || [])];
+                                              [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
+                                              updateEditingTask('fallback_llm_provider_ids', list);
+                                            }}
+                                          />
+                                          <Button
+                                            size="small"
+                                            danger
+                                            icon={<DeleteOutlined />}
+                                            onClick={() => {
+                                              const list = [...(editingTask.fallback_llm_provider_ids || [])];
+                                              list.splice(idx, 1);
+                                              updateEditingTask('fallback_llm_provider_ids', list);
+                                            }}
+                                          />
+                                        </Space>
+                                      }
+                                    >
+                                      <ProviderSelect
+                                        providers={payload.llm_providers}
+                                        value={fbId}
+                                        onChange={(val) => {
+                                          const list = [...(editingTask.fallback_llm_provider_ids || [])];
+                                          list[idx] = val;
+                                          updateEditingTask('fallback_llm_provider_ids', list);
+                                        }}
+                                        allowEmpty
+                                      />
+                                    </Card>
+                                  );
+                                })}
+                              </Space>
+                            ),
+                          },
+                          {
+                            key: 'summary-prompts',
+                            label: locale === 'zh' ? '单轮摘要与短期记忆 Prompt 覆盖' : 'Strategy & Short-Memory Prompt Overrides',
+                            children: (
+                              <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                                <div className="form-field">
+                                  <label>{t('strategyPrompt')}</label>
+                                  <PromptEditor
+                                    value={editingTask.strategy_prompt || editingTask.summarizer?.strategy_prompt || ''}
+                                    onChange={(v) => { updateEditingTask('strategy_prompt', v); updateEditingTaskSummarizer('strategy_prompt', v); }}
+                                    placeholder={DEFAULT_STRATEGY_PROMPT}
+                                  />
+                                  <PromptVarHints content={editingTask.strategy_prompt || editingTask.summarizer?.strategy_prompt || ''} vars={SUMMARIZER_PROMPT_VARS} locale={locale} />
+                                </div>
+                                <div className="form-field">
+                                  <label>{t('shortMemoryPrompt')}</label>
+                                  <PromptEditor
+                                    value={editingTask.short_memory_prompt || editingTask.summarizer?.short_memory_prompt || ''}
+                                    onChange={(v) => { updateEditingTask('short_memory_prompt', v); updateEditingTaskSummarizer('short_memory_prompt', v); }}
+                                    placeholder={DEFAULT_SHORT_MEMORY_PROMPT}
+                                  />
+                                  <PromptVarHints content={editingTask.short_memory_prompt || editingTask.summarizer?.short_memory_prompt || ''} vars={SUMMARIZER_PROMPT_VARS} locale={locale} />
+                                </div>
+                              </Space>
+                            ),
+                          },
+                          ...(taskMode === 'SPOT_DCA'
+                            ? [
+                                {
+                                  key: 'legacy-spot',
+                                  label: locale === 'zh' ? '历史初始持仓（旧版单标的字段）' : 'Legacy Initial Holdings',
+                                  children: (
+                                    <div className="field-grid">
+                                      <div className="form-field">
+                                        <label>Initial Qty</label>
+                                        <InputNumber min={0} value={editingTask.initial_qty ?? 0} onChange={(v) => updateEditingTask('initial_qty', v ?? 0)} style={{ width: '100%' }} disabled={multiSpotTask} />
+                                      </div>
+                                      <div className="form-field">
+                                        <label>Manual Avg Cost</label>
+                                        <InputNumber min={0} value={editingTask.manual_avg_cost ?? 0} onChange={(v) => updateEditingTask('manual_avg_cost', v ?? 0)} style={{ width: '100%' }} disabled={multiSpotTask} />
+                                      </div>
+                                      <div className="form-field">
+                                        <label>Initial Cost</label>
+                                        <InputNumber min={0} value={editingTask.initial_cost ?? 0} onChange={(v) => updateEditingTask('initial_cost', v ?? 0)} style={{ width: '100%' }} disabled={multiSpotTask || (Number(editingTask.initial_qty || 0) > 0 && Number(editingTask.manual_avg_cost || 0) > 0)} />
+                                      </div>
+                                    </div>
+                                  ),
+                                },
+                              ]
+                            : []),
+                        ]}
+                      />
+                    </div>
                   ),
                 },
               ]}
@@ -3434,6 +3294,6 @@ export default function AdminPage() {
           </Space>
         )}
       </Drawer>
-    </Space>
+    </div>
   );
 }

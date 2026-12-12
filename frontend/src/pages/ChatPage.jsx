@@ -942,9 +942,7 @@ export default function ChatPage({ token }) {
         <div className="x-chat-active-config">
           <Text type="secondary">{isZh ? '当前任务' : 'Current task'}</Text>
           <Text strong>{activeSubtitle || '-'}</Text>
-
         </div>
-        {!isMobile ? memoryCard : null}
       </div>
       <div className="x-chat-sidebar-list">
         <Input.Search aria-label={isZh ? '搜索会话' : 'Search conversations'} placeholder={isZh ? '搜索会话、标的' : 'Search chats or symbols'} value={sessionQuery} onChange={(event) => setSessionQuery(event.target.value)} allowClear />
@@ -977,11 +975,16 @@ export default function ChatPage({ token }) {
                 {sidebarContent}
               </Drawer>
             ) : null}
-            {isMobile ? (
-              <Drawer className="chat-memory-drawer" placement="right" title={isZh ? '当前会话记忆' : 'Conversation memory'} width="min(90vw, 420px)" open={memoryOpen} onClose={() => setMemoryOpen(false)}>
-                {memoryCard}
-              </Drawer>
-            ) : null}
+            <Drawer
+              className="chat-memory-drawer"
+              placement="right"
+              title={isZh ? '当前会话记忆' : 'Conversation memory'}
+              width={isMobile ? '90vw' : 400}
+              open={memoryOpen}
+              onClose={() => setMemoryOpen(false)}
+            >
+              {memoryCard}
+            </Drawer>
             <div className={`x-chat-shell ${isMobile ? 'is-mobile' : ''}`}>
               {!isMobile ? <aside className="x-chat-sidebar">{sidebarContent}</aside> : null}
               <section className="x-chat-main">
@@ -1003,9 +1006,38 @@ export default function ChatPage({ token }) {
                     </div>
                   </Space>
                   <Space size={8}>
-                    {isMobile ? <Button aria-label={isZh ? '会话记忆' : 'Conversation memory'} icon={<DatabaseOutlined />} onClick={() => setMemoryOpen(true)} /> : null}
-                    <Button aria-label={isZh ? '刷新记录' : 'Refresh history'} title={isZh ? '只重新读取已保存记录，不重发问题' : 'Reload saved history without resending'} icon={<ReloadOutlined />} disabled={streaming || sessionLoading || !currentSessionId} onClick={() => { if (!sendingRef.current) setReloadVersion((value) => value + 1); }} />
-                    <Button aria-label={t('createSession')} disabled={streaming} icon={<PlusOutlined />} onClick={openCreateSessionModal}>{isMobile ? null : t('createSession')}</Button>
+                    <Button
+                      size="small"
+                      aria-label={isZh ? '会话记忆' : 'Conversation memory'}
+                      icon={<DatabaseOutlined />}
+                      onClick={() => setMemoryOpen(true)}
+                    >
+                      {!isMobile ? (
+                        <span>
+                          {isZh ? '会话记忆' : 'Memory'}
+                          {conversationMemory?.total_message_count != null
+                            ? ` (${conversationMemory.compacted_message_count || 0}/${conversationMemory.total_message_count})`
+                            : ''}
+                        </span>
+                      ) : null}
+                    </Button>
+                    <Button
+                      size="small"
+                      aria-label={isZh ? '刷新记录' : 'Refresh history'}
+                      title={isZh ? '只重新读取已保存记录，不重发问题' : 'Reload saved history without resending'}
+                      icon={<ReloadOutlined />}
+                      disabled={streaming || sessionLoading || !currentSessionId}
+                      onClick={() => { if (!sendingRef.current) setReloadVersion((value) => value + 1); }}
+                    />
+                    {isMobile ? (
+                      <Button
+                        size="small"
+                        aria-label={t('createSession')}
+                        disabled={streaming}
+                        icon={<PlusOutlined />}
+                        onClick={openCreateSessionModal}
+                      />
+                    ) : null}
                   </Space>
                 </div>
                 <div className="x-chat-main-body">

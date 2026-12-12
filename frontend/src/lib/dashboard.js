@@ -30,6 +30,133 @@ export function activityRecordKey(row) {
     row.trade_id || row.id || row.order_id || '', row.event_type || '', row.timestamp || '']);
 }
 
+export function agentDisplayTitle(agent) {
+  if (!agent) return '';
+  const explicitTitle = String(agent.title || '').trim();
+  if (explicitTitle) return explicitTitle;
+  const rawDisplay = String(agent.display_name || '').trim();
+  if (rawDisplay) {
+    const cleaned = rawDisplay.replace(/\s*\((?:REAL|STRATEGY|SPOT_DCA)\)\s*$/i, '').trim();
+    if (cleaned) return cleaned;
+  }
+  return String(agent.config_id || '').trim();
+}
+
+function finiteOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+export function extractSeriesLatestEquity(item) {
+  if (!item) return null;
+  const direct = finiteOrNull(item.latest_equity);
+  if (direct !== null) return direct;
+  const points = Array.isArray(item.points) ? item.points : [];
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    const val = finiteOrNull(points[i]?.equity);
+    if (val !== null) return val;
+  }
+  return null;
+}
+
+export function extractSeriesReturnPct(item) {
+  if (!item) return null;
+  const direct = finiteOrNull(item.return_pct);
+  if (direct !== null) return direct;
+  const points = Array.isArray(item.points) ? item.points : [];
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    const val = finiteOrNull(points[i]?.holding_return_pct ?? points[i]?.return_pct);
+    if (val !== null) return val;
+  }
+  return null;
+}
+
+export function findMatchedSeries(series = [], configId) {
+  if (!configId || !Array.isArray(series)) return null;
+  return (
+    series.find(
+      (item) =>
+        item?.config_id === configId ||
+        (Array.isArray(item?.config_ids) && item.config_ids.includes(configId)),
+    ) || null
+  );
+}
+
+export function resolveAgentLatestEquity(agent, matchedSeries = null) {
+  if (agent && Object.prototype.hasOwnProperty.call(agent, 'latest_equity')) {
+    return finiteOrNull(agent.latest_equity);
+  }
+  return extractSeriesLatestEquity(matchedSeries);
+}
+
+export function resolveAgentReturnPct(agent, matchedSeries = null) {
+  if (agent && Object.prototype.hasOwnProperty.call(agent, 'return_pct')) {
+    return finiteOrNull(agent.return_pct);
+  }
+  return extractSeriesReturnPct(matchedSeries);
+}
+
+export function normalizePositionSummary(agent) {
+  const raw = agent?.position_summary;
+  if (!raw || typeof raw !== 'object') {
+    return {
+      status: 'unknown',
+      count: null,
+      unrealized_pnl: null,
+      observed_at: null,
+      positions: [],
+    };
+  }
+  const status =
+    raw.status === 'open' || raw.status === 'flat' || raw.status === 'unknown'
+      ? raw.status
+      : 'unknown';
+  const observedAt = finiteOrNull(raw.observed_at);
+
+  if (status === 'flat') {
+    return {
+      status: 'flat',
+      count: 0,
+      unrealized_pnl: finiteOrNull(raw.unrealized_pnl) ?? 0,
+      observed_at: observedAt,
+      positions: [],
+    };
+  }
+
+  if (status === 'open') {
+    const positions = Array.isArray(raw.positions)
+      ? raw.positions
+          .filter((item) => item && typeof item === 'object')
+          .map((item) => ({
+            symbol: String(item.symbol || '').trim(),
+            side: String(item.side || '').toUpperCase(),
+            amount: finiteOrNull(item.amount),
+            entry_price: finiteOrNull(item.entry_price),
+            mark_price: finiteOrNull(item.mark_price),
+            unrealized_pnl: finiteOrNull(item.unrealized_pnl),
+          }))
+      : [];
+    const rawCount = finiteOrNull(raw.count);
+    const count = rawCount !== null && rawCount >= 0 ? Math.trunc(rawCount) : positions.length;
+    return {
+      status: 'open',
+      count,
+      unrealized_pnl: finiteOrNull(raw.unrealized_pnl),
+      observed_at: observedAt,
+      positions,
+    };
+  }
+
+  return {
+    status: 'unknown',
+    count: null,
+    unrealized_pnl: null,
+    observed_at: observedAt,
+    positions: [],
+  };
+}
+
 // Keep case intact: the API distinguishes one minute (1m) from one month (1M).
 export const CHART_TIMEFRAME_STORAGE_KEY = 'crypto-agent-chart-timeframe';
 export const CHART_TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M'];
@@ -64,8 +191,6 @@ export function saveChartTimeframe(value, storage) {
 export function chartTimeframeOptions(configured, selected) {
   const valid = Array.isArray(configured) ? configured.filter(isChartTimeframe) : [];
   const options = new Set(valid.length ? valid : DEFAULT_CHART_TIMEFRAMES);
-  // Market-context settings vary by task; the chart API also accepts a saved
-  // viewing interval even when it isn't part of that task's prompt context.
   if (isChartTimeframe(selected)) options.add(selected);
   return CHART_TIMEFRAMES.filter((value) => options.has(value));
 }

@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import {
   workspaceSignature,
   activityRecordKey,
+  agentDisplayTitle,
+  findMatchedSeries,
+  normalizePositionSummary,
+  resolveAgentLatestEquity,
+  resolveAgentReturnPct,
   selectDashboardTab,
   selectAgentId,
   filterAgents,
@@ -125,4 +130,58 @@ test('global task workspace keeps different symbols and selects the first enable
   assert.equal(selectDashboardTab(agents, null), 'eth');
   assert.equal(selectDashboardTab(agents, 'btc'), 'btc');
   assert.equal(JSON.parse(workspaceSignature(agents)).length, 2);
+});
+
+test('agentDisplayTitle strips redundant mode suffixes while preferring explicit title', () => {
+  assert.equal(agentDisplayTitle({ config_id: 'btc-1', title: 'BTC Trend', display_name: 'BTC Trend (REAL)' }), 'BTC Trend');
+  assert.equal(agentDisplayTitle({ config_id: 'eth-1', display_name: 'ETH Momentum (STRATEGY)' }), 'ETH Momentum');
+  assert.equal(agentDisplayTitle({ config_id: 'spot-1', display_name: 'DCA Basket (SPOT_DCA)' }), 'DCA Basket');
+  assert.equal(agentDisplayTitle({ config_id: 'fallback-id' }), 'fallback-id');
+});
+
+test('dashboard equity and return respect explicit null without falling back to compare series', () => {
+  const series = [
+    { config_id: 'shared-group', config_ids: ['agent-a', 'agent-b'], latest_equity: 12000, return_pct: 8.5 },
+  ];
+  const matched = findMatchedSeries(series, 'agent-b');
+  assert.equal(matched?.config_id, 'shared-group');
+
+  // Legacy agent without latest_equity/return_pct keys falls back to grouped series
+  assert.equal(resolveAgentLatestEquity({ config_id: 'agent-b' }, matched), 12000);
+  assert.equal(resolveAgentReturnPct({ config_id: 'agent-b' }, matched), 8.5);
+
+  // New backend explicitly returning null MUST remain null (never overridden by fallback)
+  assert.equal(resolveAgentLatestEquity({ config_id: 'agent-b', latest_equity: null }, matched), null);
+  assert.equal(resolveAgentReturnPct({ config_id: 'agent-b', return_pct: null }, matched), null);
+
+  // New backend returning numbers takes direct precedence
+  assert.equal(resolveAgentLatestEquity({ config_id: 'agent-b', latest_equity: 10125.5 }, matched), 10125.5);
+  assert.equal(resolveAgentReturnPct({ config_id: 'agent-b', return_pct: 1.255 }, matched), 1.255);
+});
+
+test('normalizePositionSummary handles open, flat, unknown, missing, and missing-valuation open positions', () => {
+  const openPos = normalizePositionSummary({
+    position_summary: {
+      status: 'open',
+      count: 2,
+      unrealized_pnl: null,
+      observed_at: 1797091200,
+      positions: [{ symbol: 'BTC/USDT:USDT', side: 'LONG', amount: 0.01, unrealized_pnl: null }],
+    },
+  });
+  assert.equal(openPos.status, 'open');
+  assert.equal(openPos.count, 2);
+  assert.equal(openPos.unrealized_pnl, null);
+  assert.equal(openPos.positions[0].unrealized_pnl, null);
+
+  const flatPos = normalizePositionSummary({
+    position_summary: { status: 'flat', count: 0, unrealized_pnl: 0, observed_at: 1797091200, positions: [] },
+  });
+  assert.equal(flatPos.status, 'flat');
+  assert.equal(flatPos.count, 0);
+
+  const missingLegacy = normalizePositionSummary({ config_id: 'old-agent', order_total: 0 });
+  assert.equal(missingLegacy.status, 'unknown');
+  assert.equal(missingLegacy.count, null);
+  assert.equal(missingLegacy.unrealized_pnl, null);
 });

@@ -13,6 +13,7 @@ import {
   Modal,
   Pagination,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Spin,
@@ -39,7 +40,6 @@ import { api } from '../lib/api';
 import { chartTimeframeOptions, isChartTimeframe, activityRecordKey } from '../lib/dashboard';
 import { exitModeLabel, resolveExitMode, exitQuantityLabel } from '../lib/exitManagement';
 import { usePreferences } from '../app/usePreferences';
-import '../pages/DashboardPage.css';
 
 const { Text, Title } = Typography;
 const { TextArea } = Input;
@@ -47,7 +47,8 @@ const { useBreakpoint } = Grid;
 
 function memorySaveError(error, locale) {
   if (error.response?.status === 401) {
-    return locale === 'zh' ? '登录已失效，请重新登录后重试。编辑内容已保留。'
+    return locale === 'zh'
+      ? '登录已失效，请重新登录后重试。编辑内容已保留。'
       : 'Your session has expired. Sign in again and retry. Your edits are preserved.';
   }
   return error.message || (locale === 'zh' ? '保存失败，请重试。' : 'Save failed. Please retry.');
@@ -70,7 +71,6 @@ function MobileRecordList({ items, emptyText, renderItem }) {
   if (!items?.length) {
     return <Empty description={emptyText} />;
   }
-
   return <div className="dashboard-mobile-list">{items.map(renderItem)}</div>;
 }
 
@@ -84,7 +84,6 @@ function formatPositionValue(value) {
   const decimals = abs >= 0.01 ? 4 : abs >= 0.0001 ? 6 : 8;
   return numeric.toFixed(decimals).replace(/\.?0+$/, '');
 }
-
 
 function isSpotMode(mode) {
   return String(mode || '').toUpperCase() === 'SPOT_DCA';
@@ -174,14 +173,16 @@ function OrderRecordCard({ row, t }) {
       key={activityRecordKey(row)}
       size="small"
       className="dashboard-mobile-card order-record-card activity-record-card"
-      title={(
-        <Space size={8} wrap>
+      title={
+        <Space size={6} wrap>
           {row.symbol ? <Tag>{row.symbol}</Tag> : null}
           <Tag color={tagColor}>{row.event_label || row.action_label || row.status || '-'}</Tag>
           {row.is_auto ? <Tag color="cyan">AUTO</Tag> : null}
-          <Text type="secondary" className="activity-time">{row.timestamp || '-'}</Text>
+          <Text type="secondary" className="tabular-num" style={{ fontSize: 12 }}>
+            {row.timestamp || '-'}
+          </Text>
         </Space>
-      )}
+      }
     >
       <div className="activity-metric-grid">
         <ActivityMetric label={t('side')} value={row.direction_label || row.side || '-'} />
@@ -205,10 +206,18 @@ function OrderRecordCard({ row, t }) {
         </div>
       ) : null}
 
-      {(row.take_profit || row.stop_loss || row.strategy_note) ? (
+      {row.take_profit || row.stop_loss || row.strategy_note ? (
         <div className="activity-risk-row">
-          {row.take_profit ? <Tag color="green">TP <CopyNumber value={row.take_profit} /></Tag> : null}
-          {row.stop_loss ? <Tag color="red">SL <CopyNumber value={row.stop_loss} /></Tag> : null}
+          {row.take_profit ? (
+            <Tag color="green">
+              TP <CopyNumber value={row.take_profit} />
+            </Tag>
+          ) : null}
+          {row.stop_loss ? (
+            <Tag color="red">
+              SL <CopyNumber value={row.stop_loss} />
+            </Tag>
+          ) : null}
           {row.strategy_note ? <Text type="secondary">{row.strategy_note}</Text> : null}
         </div>
       ) : null}
@@ -223,38 +232,196 @@ function OrderRecordCard({ row, t }) {
   );
 }
 
-const ORDERS_PER_PAGE = 5;
+const MOBILE_ORDERS_PER_PAGE = 5;
 
-function PaginatedOrderList({ orders, t }) {
+function OrderHistoryList({ orders, t, isMobile }) {
   const [currentPage, setCurrentPage] = useState(1);
+
   if (!orders?.length) return <Empty description={t('noData')} />;
-  const totalPages = Math.ceil(orders.length / ORDERS_PER_PAGE);
-  const safePage = Math.min(currentPage, totalPages);
-  const pageOrders = orders.slice((safePage - 1) * ORDERS_PER_PAGE, safePage * ORDERS_PER_PAGE);
-  return (
-    <div className="paginated-order-list">
-      <div className="paginated-order-cards">
-        {pageOrders.map((row) => <OrderRecordCard key={activityRecordKey(row)} row={row} t={t} />)}
-      </div>
-      {totalPages > 1 && (
-        <div className="order-pagination">
-          <Pagination
-            size="small"
-            current={safePage}
-            total={orders.length}
-            pageSize={ORDERS_PER_PAGE}
-            onChange={setCurrentPage}
-            showSizeChanger={false}
-            hideOnSinglePage={false}
-          />
+
+  if (isMobile) {
+    const totalPages = Math.ceil(orders.length / MOBILE_ORDERS_PER_PAGE);
+    const safePage = Math.min(currentPage, totalPages);
+    const pageOrders = orders.slice((safePage - 1) * MOBILE_ORDERS_PER_PAGE, safePage * MOBILE_ORDERS_PER_PAGE);
+    return (
+      <div className="paginated-order-list">
+        <div className="paginated-order-cards">
+          {pageOrders.map((row) => (
+            <OrderRecordCard key={activityRecordKey(row)} row={row} t={t} />
+          ))}
         </div>
-      )}
-    </div>
+        {totalPages > 1 ? (
+          <div className="order-pagination">
+            <Pagination
+              size="small"
+              current={safePage}
+              total={orders.length}
+              pageSize={MOBILE_ORDERS_PER_PAGE}
+              onChange={setCurrentPage}
+              showSizeChanger={false}
+            />
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <Table
+      size="small"
+      rowKey={activityRecordKey}
+      dataSource={orders}
+      pagination={{ pageSize: 10, size: 'small', hideOnSinglePage: orders.length <= 10 }}
+      scroll={{ x: 820 }}
+      expandable={{
+        rowExpandable: (row) =>
+          Boolean(
+            row.order_id ||
+              row.parent_order_id ||
+              row.trade_id ||
+              row.take_profit ||
+              row.stop_loss ||
+              row.strategy_note ||
+              row.reason,
+          ),
+        expandedRowRender: (row) => {
+          const idRows = [
+            row.order_id ? { label: t('orderId'), value: row.order_id } : null,
+            row.parent_order_id && row.parent_order_id !== row.order_id
+              ? { label: 'Parent ID', value: row.parent_order_id }
+              : null,
+            row.trade_id ? { label: 'Trade ID', value: row.trade_id } : null,
+          ].filter(Boolean);
+          return (
+            <div className="order-expand-detail">
+              {idRows.length ? (
+                <Space size={16} wrap>
+                  {idRows.map((item) => (
+                    <span key={item.label}>
+                      <Text type="secondary">{item.label}: </Text>
+                      <CopyText value={item.value} className="activity-id-value" />
+                    </span>
+                  ))}
+                </Space>
+              ) : null}
+              {row.take_profit || row.stop_loss || row.strategy_note ? (
+                <Space size={8} wrap>
+                  {row.take_profit ? (
+                    <Tag color="green">
+                      TP <CopyNumber value={row.take_profit} />
+                    </Tag>
+                  ) : null}
+                  {row.stop_loss ? (
+                    <Tag color="red">
+                      SL <CopyNumber value={row.stop_loss} />
+                    </Tag>
+                  ) : null}
+                  {row.strategy_note ? <Text type="secondary">{row.strategy_note}</Text> : null}
+                </Space>
+              ) : null}
+              {row.reason ? (
+                <div>
+                  <Text type="secondary">{t('reason')}: </Text>
+                  <span>{row.reason}</span>
+                </div>
+              ) : null}
+            </div>
+          );
+        },
+      }}
+      columns={[
+        {
+          title: t('time'),
+          dataIndex: 'timestamp',
+          width: 150,
+          render: (val) => <span className="tabular-num">{val || '—'}</span>,
+        },
+        {
+          title: t('symbol'),
+          dataIndex: 'symbol',
+          width: 120,
+          render: (val) => val || '—',
+        },
+        {
+          title: t('status'),
+          key: 'event',
+          width: 160,
+          render: (_, row) => (
+            <Space size={4} wrap>
+              <Tag color={getOrderTagColor(row)} style={{ marginInlineEnd: 0 }}>
+                {row.event_label || row.action_label || row.status || '—'}
+              </Tag>
+              {row.is_auto ? (
+                <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+                  AUTO
+                </Tag>
+              ) : null}
+            </Space>
+          ),
+        },
+        {
+          title: t('side'),
+          key: 'side',
+          width: 90,
+          render: (_, row) => row.direction_label || row.side || '—',
+        },
+        {
+          title: t('price'),
+          key: 'price',
+          align: 'right',
+          width: 110,
+          render: (_, row) => <CopyNumber value={row.price ?? row.entry_price} />,
+        },
+        {
+          title: t('amount'),
+          dataIndex: 'amount',
+          align: 'right',
+          width: 100,
+          render: (val) => <CopyNumber value={val} />,
+        },
+        {
+          title: 'PnL',
+          key: 'pnl',
+          align: 'right',
+          width: 100,
+          render: (_, row) => {
+            const pnl = Number(row.realized_pnl ?? row.pnl ?? 0);
+            const hasPnl = Number.isFinite(pnl) && Math.abs(pnl) > 1e-12;
+            const cls = hasPnl ? (pnl > 0 ? 'ds-value-positive' : 'ds-value-negative') : 'ds-value-muted';
+            return <span className={`tabular-num ${cls}`}>{formatPositionValue(pnl)}</span>;
+          },
+        },
+        {
+          title: 'Fee',
+          key: 'fee',
+          align: 'right',
+          width: 100,
+          render: (_, row) =>
+            row.fee !== null && row.fee !== undefined ? (
+              <span className="tabular-num">{`${formatPositionValue(row.fee)} ${row.fee_currency || ''}`.trim()}</span>
+            ) : (
+              '—'
+            ),
+        },
+      ]}
+    />
   );
 }
 
-export function WorkspacePanel({ compact = false, workspace, timeframe, setTimeframe, authenticated, onMemorySaved, chartLoading = false, chartError = false, chartSymbol, setChartSymbol }) {
+export function WorkspacePanel({
+  compact = false,
+  workspace,
+  timeframe,
+  setTimeframe,
+  authenticated,
+  onMemorySaved,
+  chartLoading = false,
+  chartError = false,
+  chartSymbol,
+  setChartSymbol,
+}) {
   const { t, locale } = usePreferences();
+  const zh = locale === 'zh';
   const timeframeControlsRef = useRef(null);
   useEffect(() => {
     const controls = timeframeControlsRef.current;
@@ -269,20 +436,26 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
   const isMobile = !screens.md;
   const agent = workspace?.agent;
   const position = workspace?.position || {};
-  const positionUnavailable = Boolean(position.error || position.position_complete === false || position.sync_status === 'partial'
-    || position.errors?.some((error) => String(error).includes('fetch_positions_failed')));
+  const positionUnavailable = Boolean(
+    position.error ||
+      position.position_complete === false ||
+      position.sync_status === 'partial' ||
+      position.errors?.some((error) => String(error).includes('fetch_positions_failed')),
+  );
   const kline = workspace?.kline || {};
   const shortMemories = workspace?.short_memories?.short_memories || [];
   const recentOrders = workspace?.orders?.orders || [];
   const pendingOrders = kline?.pending_orders || [];
-  const ordersEmptyText = kline?.orders_complete === false
-    ? (locale === 'zh' ? '挂单读取不完整，不能确认无挂单。' : 'Order data is incomplete; no-orders status is unconfirmed.')
-    : t('noOpenOrders');
+  const ordersEmptyText =
+    kline?.orders_complete === false
+      ? zh
+        ? '挂单读取不完整，不能确认无挂单。'
+        : 'Order data is incomplete; no-orders status is unconfirmed.'
+      : t('noOpenOrders');
   const spotMode = isSpotMode(agent?.mode || position?.mode);
   const spotStats = position?.dca_stats || {};
   const accountState = workspace.sections?.account;
   const chartSymbols = agent?.symbols?.length ? agent.symbols : [agent?.symbol].filter(Boolean);
-
 
   const requestedChartSymbol = chartSymbols.includes(chartSymbol) ? chartSymbol : agent?.symbol;
   const displayedChartSymbol = kline.symbol || agent?.symbol;
@@ -290,6 +463,7 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
   const independentExits = exitMode === 'independent_exits';
 
   const [activeView, setActiveView] = useState('overview');
+  const [historySubView, setHistorySubView] = useState(() => (authenticated ? 'positions' : 'orders'));
   const [historyRevision, setHistoryRevision] = useState(0);
   const [editingMemory, setEditingMemory] = useState(null);
   const [memoryEditText, setMemoryEditText] = useState('');
@@ -301,6 +475,8 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
   const [clearTp, setClearTp] = useState(false);
   const [clearSl, setClearSl] = useState(false);
   const [protectionSaving, setProtectionSaving] = useState(false);
+
+  const effectiveHistoryView = authenticated ? historySubView : 'orders';
 
   const openProtectionModal = (pos) => {
     setEditingProtection(pos);
@@ -320,8 +496,16 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
         config_id: agent.config_id,
         symbol: editingProtection.symbol || agent.symbol,
         side: editingProtection.side,
-        stop_loss: slCleared ? null : (protectionSl !== null && protectionSl !== undefined && protectionSl !== '' ? Number(protectionSl) : null),
-        take_profit: tpCleared ? null : (protectionTp !== null && protectionTp !== undefined && protectionTp !== '' ? Number(protectionTp) : null),
+        stop_loss: slCleared
+          ? null
+          : protectionSl !== null && protectionSl !== undefined && protectionSl !== ''
+            ? Number(protectionSl)
+            : null,
+        take_profit: tpCleared
+          ? null
+          : protectionTp !== null && protectionTp !== undefined && protectionTp !== ''
+            ? Number(protectionTp)
+            : null,
         clear_stop_loss: slCleared,
         clear_take_profit: tpCleared,
         expected_revision: editingProtection.protection_revision,
@@ -373,14 +557,16 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
   const changingTimeframe = displayedTimeframe !== timeframe || displayedChartSymbol !== requestedChartSymbol;
   const waitingForChart = chartLoading || (changingTimeframe && !chartError);
   const chartStatus = waitingForChart
-    ? (locale === 'zh'
+    ? zh
       ? `${changingTimeframe ? '正在加载' : '正在更新'} ${requestedChartSymbol || ''} ${timeframe}，当前显示 ${displayedChartSymbol || ''} ${displayedTimeframe || '—'}。`
-      : `${changingTimeframe ? 'Loading' : 'Updating'} ${requestedChartSymbol || ''} ${timeframe}; showing ${displayedChartSymbol || ''} ${displayedTimeframe || '—'}.`)
+      : `${changingTimeframe ? 'Loading' : 'Updating'} ${requestedChartSymbol || ''} ${timeframe}; showing ${displayedChartSymbol || ''} ${displayedTimeframe || '—'}.`
     : chartError
-      ? (locale === 'zh'
+      ? zh
         ? `${requestedChartSymbol || ''} ${timeframe} 行情加载失败，保留 ${displayedChartSymbol || ''} ${displayedTimeframe || '—'} 数据。`
-        : `Could not load ${requestedChartSymbol || ''} ${timeframe}. Keeping ${displayedChartSymbol || ''} ${displayedTimeframe || '—'} data.`)
-      : (locale === 'zh' ? '自动更新 · 记住上次选择' : 'Auto refresh · Interval remembered');
+        : `Could not load ${requestedChartSymbol || ''} ${timeframe}. Keeping ${displayedChartSymbol || ''} ${displayedTimeframe || '—'} data.`
+      : zh
+        ? '自动更新 · 记住上次选择'
+        : 'Auto refresh · Interval remembered';
 
   if (!agent) {
     return (
@@ -396,21 +582,49 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
   const buildSinglePositionFacts = (pos) => {
     const unrealized = Number(pos.unrealized_pnl ?? 0);
     const roi = Number(pos.roi_pct ?? 0);
-    const pnlTone = Number.isFinite(unrealized) && Math.abs(unrealized) > 1e-12 ? (unrealized > 0 ? 'fact-tone-positive' : 'fact-tone-negative') : '';
-    const roiTone = Number.isFinite(roi) && Math.abs(roi) > 1e-12 ? (roi > 0 ? 'fact-tone-positive' : 'fact-tone-negative') : '';
+    const pnlTone =
+      Number.isFinite(unrealized) && Math.abs(unrealized) > 1e-12
+        ? unrealized > 0
+          ? 'fact-tone-positive'
+          : 'fact-tone-negative'
+        : '';
+    const roiTone =
+      Number.isFinite(roi) && Math.abs(roi) > 1e-12 ? (roi > 0 ? 'fact-tone-positive' : 'fact-tone-negative') : '';
     return [
-      { label: t('side'), value: pos.side ? <Tag color={pos.side === 'SHORT' ? 'red' : 'green'} style={{ margin: 0 }}>{pos.side}</Tag> : '-' },
+      {
+        label: t('side'),
+        value: pos.side ? (
+          <Tag color={pos.side === 'SHORT' ? 'red' : 'green'} style={{ margin: 0 }}>
+            {pos.side}
+          </Tag>
+        ) : (
+          '-'
+        ),
+      },
       { label: t('entry'), value: <CopyNumber value={pos.entry_price} /> },
       { label: t('mark'), value: <CopyNumber value={pos.mark_price} /> },
       { label: t('qty'), value: <CopyNumber value={pos.qty || pos.amount || pos.contracts} /> },
       { label: t('unrealizedPnl'), value: <span className={pnlTone}>{formatPositionValue(pos.unrealized_pnl ?? 0)}</span> },
       { label: t('roiPct'), value: <span className={roiTone}>{`${formatPositionValue(pos.roi_pct ?? 0)}%`}</span> },
       { label: t('leverage'), value: pos.leverage ? `${pos.leverage}x` : '-' },
-      ...(!independentExits ? [
-        { label: t('takeProfit'), value: pos.take_profit ? <CopyNumber value={pos.take_profit} /> : '-' },
-        { label: t('stopLoss'), value: pos.stop_loss ? <CopyNumber value={pos.stop_loss} /> : '-' },
-        { label: locale === 'zh' ? '保护状态' : 'Protection', value: <Tag color={pos.protection_error ? 'red' : pos.protection_state === 'ACTIVE' ? 'green' : 'orange'}>{pos.protection_error ? (locale === 'zh' ? '待核验' : 'Unverified') : pos.protection_state || (locale === 'zh' ? '未设置' : 'Not set')}</Tag> },
-      ] : []),
+      ...(!independentExits
+        ? [
+            { label: t('takeProfit'), value: pos.take_profit ? <CopyNumber value={pos.take_profit} /> : '-' },
+            { label: t('stopLoss'), value: pos.stop_loss ? <CopyNumber value={pos.stop_loss} /> : '-' },
+            {
+              label: zh ? '保护状态' : 'Protection',
+              value: (
+                <Tag color={pos.protection_error ? 'red' : pos.protection_state === 'ACTIVE' ? 'green' : 'orange'}>
+                  {pos.protection_error
+                    ? zh
+                      ? '待核验'
+                      : 'Unverified'
+                    : pos.protection_state || (zh ? '未设置' : 'Not set')}
+                </Tag>
+              ),
+            },
+          ]
+        : []),
     ];
   };
 
@@ -418,20 +632,28 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
     <Card className="panel-card market-chart-card">
       <div className="market-chart-toolbar">
         <div className="market-chart-heading">
-          <Title level={5}>{compact ? (locale === 'zh' ? '市场行情' : 'Market') : t('liveWorkspace')}</Title>
-          <Text type="secondary">{displayedChartSymbol || '—'} · {locale === 'zh' ? '当前图表 ' : 'Showing '}<strong>{displayedTimeframe || '—'}</strong></Text>
+          <Title level={5}>{compact ? (zh ? '市场行情' : 'Market') : t('liveWorkspace')}</Title>
+          <Text type="secondary">
+            {displayedChartSymbol || '—'} · <strong>{displayedTimeframe || '—'}</strong>
+          </Text>
         </div>
         <div className="market-chart-controls">
           {spotMode && chartSymbols.length > 1 && setChartSymbol ? (
             <Select
-              aria-label={locale === 'zh' ? '图表标的' : 'Chart symbol'}
+              size="small"
+              aria-label={zh ? '图表标的' : 'Chart symbol'}
               value={requestedChartSymbol}
               options={chartSymbols.map((symbol) => ({ value: symbol, label: symbol }))}
               onChange={setChartSymbol}
-              style={{ minWidth: 140 }}
+              style={{ minWidth: 136 }}
             />
           ) : null}
-          <div ref={timeframeControlsRef} className="market-chart-timeframes" role="group" aria-label={locale === 'zh' ? 'K线周期' : 'Chart interval'}>
+          <div
+            ref={timeframeControlsRef}
+            className="market-chart-timeframes"
+            role="group"
+            aria-label={zh ? 'K线周期' : 'Chart interval'}
+          >
             {timeframeOptions.map((value) => (
               <button
                 key={value}
@@ -446,55 +668,106 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
           </div>
         </div>
       </div>
-      {(!compact || waitingForChart || chartError) && <div className={`market-chart-status${chartError && !waitingForChart ? ' is-error' : ''}`} role="status" aria-live="polite" aria-atomic="true">
-        {waitingForChart ? <Spin size="small" /> : null}
-        <span>{chartStatus}</span>
-        {chartError && !waitingForChart ? (
-          <Button type="link" size="small" icon={<ReloadOutlined />} onClick={() => window.dispatchEvent(new Event('crypto-agent-dashboard-refresh'))}>
-            {locale === 'zh' ? '重试' : 'Retry'}
-          </Button>
-        ) : null}
-      </div>}
-      {compact && !(kline.candles?.length || kline.ohlcv?.length) ? <Text type="secondary">{waitingForChart ? (locale === 'zh' ? '行情加载中…' : 'Loading market…') : (locale === 'zh' ? '暂无可用行情' : 'No market data available')}</Text> : <div className="chart-wrap chart-wrap-large" aria-busy={waitingForChart}>
-        <KlineChart payload={kline} chartKey={`${workspace?.agent?.config_id}:${displayedChartSymbol || ''}:${displayedTimeframe || 'unknown'}`} timeframe={displayedTimeframe} />
-      </div>}
+      {(!compact || waitingForChart || chartError) && (
+        <div
+          className={`market-chart-status${chartError && !waitingForChart ? ' is-error' : ''}`}
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          {waitingForChart ? <Spin size="small" /> : null}
+          <span>{chartStatus}</span>
+          {chartError && !waitingForChart ? (
+            <Button
+              type="link"
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={() => window.dispatchEvent(new Event('crypto-agent-dashboard-refresh'))}
+            >
+              {zh ? '重试' : 'Retry'}
+            </Button>
+          ) : null}
+        </div>
+      )}
+      {compact && !(kline.candles?.length || kline.ohlcv?.length) ? (
+        <Text type="secondary">
+          {waitingForChart ? (zh ? '行情加载中…' : 'Loading market…') : zh ? '暂无可用行情' : 'No market data available'}
+        </Text>
+      ) : (
+        <div className="chart-wrap chart-wrap-large" aria-busy={waitingForChart}>
+          <KlineChart
+            payload={kline}
+            chartKey={`${workspace?.agent?.config_id}:${displayedChartSymbol || ''}:${displayedTimeframe || 'unknown'}`}
+            timeframe={displayedTimeframe}
+          />
+        </div>
+      )}
     </Card>
   );
 
   const positionPanel = (
     <Card className="panel-card">
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-        {accountState?.loading && <Text type="secondary"><Spin size="small" /> {locale === 'zh' ? '正在更新账户…' : 'Updating account…'}</Text>}
-        {accountState?.updatedAt && <Text className="account-updated" type="secondary">{locale === 'zh' ? '账户更新于 ' : 'Account updated '}{new Date(accountState.updatedAt).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-GB', { hour12: false })}</Text>}
+        {accountState?.loading ? (
+          <Text type="secondary">
+            <Spin size="small" /> {zh ? '正在更新账户…' : 'Updating account…'}
+          </Text>
+        ) : null}
         <div className="position-header-row">
           <Space size={8} wrap>
-            <Text strong>{spotMode ? (locale === 'zh' ? '当前持仓' : 'Current holdings') : t('positions')}</Text>
-            {spotMode && !compact ? <Tag color="gold">SPOT_DCA</Tag> : null}
-            {!spotMode ? <Tag color={independentExits ? 'blue' : 'default'}>{exitModeLabel(exitMode, locale)}</Tag> : null}
+            <Text strong>{spotMode ? (zh ? '当前持仓' : 'Current holdings') : t('positions')}</Text>
+            {!spotMode ? (
+              <Tag color={independentExits ? 'blue' : 'default'}>{exitModeLabel(exitMode, locale)}</Tag>
+            ) : null}
             {!spotMode && !independentExits && authenticated && activePositions.length === 1 ? (
               <Button size="small" icon={<EditOutlined />} onClick={() => openProtectionModal(activePositions[0])}>
                 {t('adjustTpSl')}
               </Button>
             ) : null}
           </Space>
-          {(!compact || !spotMode) && <div className="position-kpi-strip">
-            {spotMode ? (
-              <>
-                <div className="position-kpi-item"><span>{t('marketValue')}</span><strong>{formatPositionValue(spotStats.market_value)}</strong></div>
-                <div className="position-kpi-item"><span>{t('remainingCost')}</span><strong>{formatPositionValue(spotStats.remaining_cost ?? spotStats.total_invested)}</strong></div>
-              </>
-            ) : (
-              <>
-                <div className="position-kpi-item"><span>{t('marginBalance')}</span><strong>{formatPositionValue(getMarginBalance(workspace))}</strong></div>
-                <div className="position-kpi-item"><span>{t('walletBalance')}</span><strong>{formatPositionValue(position.balance)}</strong></div>
-              </>
-            )}
-          </div>}
+          {!compact || !spotMode ? (
+            <div className="position-kpi-strip">
+              {spotMode ? (
+                <>
+                  <div className="position-kpi-item">
+                    <span>{t('marketValue')}</span>
+                    <strong>{formatPositionValue(spotStats.market_value)}</strong>
+                  </div>
+                  <div className="position-kpi-item">
+                    <span>{t('remainingCost')}</span>
+                    <strong>{formatPositionValue(spotStats.remaining_cost ?? spotStats.total_invested)}</strong>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="position-kpi-item">
+                    <span>{t('marginBalance')}</span>
+                    <strong>{formatPositionValue(getMarginBalance(workspace))}</strong>
+                  </div>
+                  <div className="position-kpi-item">
+                    <span>{t('walletBalance')}</span>
+                    <strong>{formatPositionValue(position.balance)}</strong>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : null}
         </div>
         {spotMode ? (
-          <SpotHoldings configId={agent.config_id} symbols={chartSymbols} stats={spotStats} authenticated={authenticated} />
+          <SpotHoldings
+            configId={agent.config_id}
+            symbols={chartSymbols}
+            stats={spotStats}
+            authenticated={authenticated}
+          />
         ) : activePositions.length === 0 ? (
-          <Text type={positionUnavailable ? 'warning' : 'secondary'}>{positionUnavailable ? (locale === 'zh' ? '仓位读取不完整，不能确认空仓。' : 'Position data is incomplete; flat exposure is not confirmed.') : t('noActivePositions')}</Text>
+          <Text type={positionUnavailable ? 'warning' : 'secondary'}>
+            {positionUnavailable
+              ? zh
+                ? '仓位读取不完整，不能确认空仓。'
+                : 'Position data is incomplete; flat exposure is not confirmed.'
+              : t('noActivePositions')}
+          </Text>
         ) : hasDualPosition ? (
           <div className="dual-position-grid">
             {activePositions.map((pos, idx) => (
@@ -519,8 +792,11 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
         ) : (
           <FactGrid items={buildSinglePositionFacts(activePositions[0])} />
         )}
-        {!spotMode ? <ExitManagementPanel management={position.exit_management} hideEmpty={compact && activePositions.length === 0} /> : null}
+        {!spotMode ? (
+          <ExitManagementPanel management={position.exit_management} hideEmpty={compact && activePositions.length === 0} />
+        ) : null}
       </Space>
+
       <Modal
         open={Boolean(editingProtection)}
         title={`${t('adjustTpSl')} - ${editingProtection?.side || ''} (${editingProtection?.symbol || agent?.symbol || ''})`}
@@ -529,14 +805,19 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
         confirmLoading={protectionSaving}
         okText={t('save')}
         cancelText={t('cancel')}
-        destroyOnClose
+        destroyOnHidden
       >
         {editingProtection ? (
           <Space direction="vertical" size="middle" style={{ width: '100%', marginTop: 12 }}>
-            <Alert type="info" showIcon message={t('tpSlNotice')} />
-            <Text type="secondary">作用于同方向整个仓位（含后续加仓）。留空保留原值；仅勾选取消才移除保护。</Text>
-            {editingProtection.protection_error ? <Alert type="error" showIcon message={editingProtection.protection_error} /> : null}
-            <Text type="secondary">最近核验：{editingProtection.protection_verified_at ? new Date(editingProtection.protection_verified_at * 1000).toLocaleString() : '尚未核验'} · {editingProtection.protection_state || '未设置'}</Text>
+            <Alert type="info" showIcon title={t('tpSlNotice')} />
+            <Text type="secondary">
+              {zh
+                ? '作用于同方向整个仓位（含后续加仓）。留空保留原值；仅勾选取消才移除保护。'
+                : 'Applies to the entire position side. Leave empty to keep current values; check clear to remove.'}
+            </Text>
+            {editingProtection.protection_error ? (
+              <Alert type="error" showIcon title={editingProtection.protection_error} />
+            ) : null}
             <Descriptions size="small" column={2} bordered>
               <Descriptions.Item label={t('side')}>
                 <Tag color={editingProtection.side === 'SHORT' ? 'red' : 'green'}>{editingProtection.side}</Tag>
@@ -593,48 +874,114 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
 
   const decisionPanel = <DecisionRunPanel agent={agent} />;
   const summaryPanel = (
-    <Card className="panel-card" title={locale === 'zh' ? '策略摘要' : 'Strategy summary'}>
-      <Text type="secondary">{locale === 'zh' ? '本轮决策与工具调用结束后，由配置的摘要模型整理。' : 'Produced by the configured summarizer after this decision and its tool calls finish.'}</Text>
-      {agent.decision?.summary_status === 'failed' && <Alert type="warning" showIcon title={locale === 'zh' ? '策略摘要失败，以下保留完整原始记录。' : 'Summary failed. The complete source is preserved below.'} />}
-      {agent.decision?.summary_status === 'skipped' && <Alert type="warning" showIcon title={locale === 'zh' ? '决策未完成，已跳过策略摘要与记忆更新。' : 'Decision incomplete. Summary and memory updates were skipped.'} />}
-      <MarkdownBlock content={agent.strategy_logic || (locale === 'zh' ? '暂无策略摘要' : 'No strategy summary yet')} />
+    <Card className="panel-card" title={zh ? '策略摘要' : 'Strategy summary'}>
+      {agent.decision?.summary_status === 'failed' ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 10 }}
+          title={zh ? '策略摘要失败，以下保留完整原始记录。' : 'Summary failed. The complete source is preserved below.'}
+        />
+      ) : null}
+      {agent.decision?.summary_status === 'skipped' ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 10 }}
+          title={zh ? '决策未完成，已跳过策略摘要与记忆更新。' : 'Decision incomplete. Summary and memory updates were skipped.'}
+        />
+      ) : null}
+      <MarkdownBlock content={agent.strategy_logic || (zh ? '暂无策略摘要' : 'No strategy summary yet')} />
     </Card>
   );
+
   const memoryStatus = agent.memory_update?.status;
-  const memoryLabels = locale === 'zh'
-    ? { pending: '本轮记忆等待更新，以下为最近可用记忆。', completed: '本轮记忆已更新', failed: '本轮记忆更新失败，保留上一版本。', partial: '本轮记忆更新未完成，保留上一版本。' }
-    : { pending: 'Memory update pending. Latest available memory is shown below.', completed: 'Memory updated for this run', failed: 'Memory update failed. Previous version retained.', partial: 'Memory update incomplete. Previous version retained.' };
+  const memoryLabels = zh
+    ? {
+        pending: '本轮记忆等待更新，以下为最近可用记忆。',
+        completed: '本轮记忆已更新',
+        failed: '本轮记忆更新失败，保留上一版本。',
+        partial: '本轮记忆更新未完成，保留上一版本。',
+      }
+    : {
+        pending: 'Memory update pending. Latest available memory is shown below.',
+        completed: 'Memory updated for this run',
+        failed: 'Memory update failed. Previous version retained.',
+        partial: 'Memory update incomplete. Previous version retained.',
+      };
+
   const memoryPanel = (
     <Card
       className="panel-card"
-      title={locale === 'zh' ? '短期记忆' : 'Short-term memory'}
-      extra={shortMemories[0] && authenticated ? (
-        <Button size="small" type="text" aria-label={locale === 'zh' ? '编辑短期记忆' : 'Edit short-term memory'} icon={<EditOutlined />} onClick={() => openMemoryEdit(shortMemories[0])} />
-      ) : null}
+      title={zh ? '短期记忆' : 'Short-term memory'}
+      extra={
+        shortMemories[0] && authenticated ? (
+          <Button
+            size="small"
+            type="text"
+            aria-label={zh ? '编辑短期记忆' : 'Edit short-term memory'}
+            icon={<EditOutlined />}
+            onClick={() => openMemoryEdit(shortMemories[0])}
+          >
+            {t('edit')}
+          </Button>
+        ) : null
+      }
     >
-      {memoryStatus && <Alert type={memoryStatus === 'completed' ? 'success' : ['failed', 'partial'].includes(memoryStatus) ? 'warning' : 'info'} showIcon title={memoryLabels[memoryStatus] || memoryStatus} description={agent.memory_update?.error || undefined} style={{ marginBottom: 12 }} />}
-      {!memoryStatus && !agent.decision?.legacy && ['failed', 'skipped'].includes(agent.decision?.summary_status) && <Alert type="info" showIcon title={locale === 'zh' ? '策略摘要未完成，本轮未更新记忆；以下为最近可用记忆。' : 'Summary incomplete; no memory update for this run. Latest available memory is shown below.'} style={{ marginBottom: 12 }} />}
-      {shortMemories[0] ? (() => {
-        const memory = shortMemories[0];
-        return (
-          <details className="content-disclosure" open>
-            <summary>{memory.window_start || memory.bucket_start} → {memory.window_end || memory.bucket_end}</summary>
+      {memoryStatus ? (
+        <Alert
+          type={memoryStatus === 'completed' ? 'success' : ['failed', 'partial'].includes(memoryStatus) ? 'warning' : 'info'}
+          showIcon
+          title={memoryLabels[memoryStatus] || memoryStatus}
+          description={agent.memory_update?.error || undefined}
+          style={{ marginBottom: 12 }}
+        />
+      ) : null}
+      {!memoryStatus && !agent.decision?.legacy && ['failed', 'skipped'].includes(agent.decision?.summary_status) ? (
+        <Alert
+          type="info"
+          showIcon
+          title={
+            zh
+              ? '策略摘要未完成，本轮未更新记忆；以下为最近可用记忆。'
+              : 'Summary incomplete; no memory update for this run. Latest available memory is shown below.'
+          }
+          style={{ marginBottom: 12 }}
+        />
+      ) : null}
+      {shortMemories[0] ? (
+        (() => {
+          const memory = shortMemories[0];
+          return (
             <Space direction="vertical" size={8} style={{ width: '100%' }}>
-              <Text type="secondary" className="memory-source-meta">
-                {locale === 'zh' ? '更新于' : 'Updated'} {memory.created_at} · {locale === 'zh' ? '来源' : 'Sources'} {memory.source_count ?? 0} {memory.version ? ` · v${memory.version}` : ''}
+              <Text type="secondary" className="memory-source-meta tabular-num">
+                {memory.window_start || memory.bucket_start} → {memory.window_end || memory.bucket_end} ·{' '}
+                {zh ? '更新于 ' : 'Updated '}
+                {memory.created_at} · {zh ? '来源 ' : 'Sources '}
+                {memory.source_count ?? 0}
+                {memory.version ? ` · v${memory.version}` : ''}
               </Text>
-              <div className="memory-reading"><MarkdownBlock content={memory.market_summary || ''} /></div>
-              <MemoryExecutionSnapshot key={`${memory.config_id}:${memory.bucket_start}`} memory={memory} authenticated={authenticated} locale={locale} />
+              <div className="memory-reading">
+                <MarkdownBlock content={memory.market_summary || ''} />
+              </div>
+              <MemoryExecutionSnapshot
+                key={`${memory.config_id}:${memory.bucket_start}`}
+                memory={memory}
+                authenticated={authenticated}
+                locale={locale}
+              />
             </Space>
-          </details>
-        );
-      })() : (
+          );
+        })()
+      ) : (
         <Empty description={t('noData')} />
       )}
       <Modal
         open={Boolean(editingMemory)}
         title={t('shortMemories')}
-        onCancel={() => { if (!memorySaving) setEditingMemory(null); }}
+        onCancel={() => {
+          if (!memorySaving) setEditingMemory(null);
+        }}
         onOk={saveMemoryEdit}
         confirmLoading={memorySaving}
         okButtonProps={{ disabled: !authenticated }}
@@ -645,8 +992,10 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
       >
         {editingMemory ? (
           <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-            {memoryError && <Alert type="error" showIcon title={memoryError} />}
-            <Text type="secondary">{editingMemory.window_start || editingMemory.bucket_start} — {editingMemory.window_end || editingMemory.bucket_end}</Text>
+            {memoryError ? <Alert type="error" showIcon title={memoryError} /> : null}
+            <Text type="secondary">
+              {editingMemory.window_start || editingMemory.bucket_start} — {editingMemory.window_end || editingMemory.bucket_end}
+            </Text>
             <TextArea rows={10} value={memoryEditText} onChange={(e) => setMemoryEditText(e.target.value)} />
           </Space>
         ) : null}
@@ -655,89 +1004,125 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
   );
 
   const ordersPanel = (
-    <div className="workspace-grid">
-      <Card className="panel-card" title={`${t('pendingOrders')} · ${displayedChartSymbol || ''}${compact ? ` (${pendingOrders.length})` : ''}`}>
-        {kline?.orders_complete === false && <Alert type="warning" showIcon title={locale === 'zh' ? '部分订单通道不可用，以下只展示已读取的挂单。' : 'Some order channels are unavailable. Only retrieved orders are shown.'} style={{ marginBottom: 12 }} />}
-        {compact && !pendingOrders.length ? <Text type="secondary">{ordersEmptyText}</Text> : isMobile ? (
-          <MobileRecordList
-            items={pendingOrders}
-            emptyText={ordersEmptyText}
-            renderItem={(row) => (
-              <Card
-                key={row.order_id || `${row.side}-${row.price}-${row.amount}`}
-                size="small"
-                className="dashboard-mobile-card summary-snippet"
-                title={row.side || '-'}
-                extra={<Tag>{row.type || '-'}</Tag>}
-              >
-                <FactGrid
-                  items={[
-                    { label: t('price'), value: <CopyNumber value={row.price} /> },
-                    ...(row.trigger_price > 0 ? [{ label: t('triggerPrice'), value: <CopyNumber value={row.trigger_price} /> }] : []),
-                    { label: t('amount'), value: row.quantity_mode === 'all' ? exitQuantityLabel(row, 'amount', locale) : <CopyNumber value={row.amount} /> },
-                    ...('remaining' in row ? [{ label: locale === 'zh' ? '剩余数量' : 'Remaining', value: exitQuantityLabel(row, 'remaining', locale) }] : []),
-                    ...(row.take_profit ? [{ label: 'TP', value: <CopyNumber value={row.take_profit} /> }] : []),
-                    ...(row.stop_loss ? [{ label: 'SL', value: <CopyNumber value={row.stop_loss} /> }] : []),
-                    { label: t('status'), value: row.status || 'OPEN' },
-                    { label: t('reason'), value: row.reason || '-' },
-                    { label: t('orderId'), value: <CopyText value={row.order_id} className="activity-id-value" /> },
-                  ]}
-                />
-              </Card>
-            )}
-          />
-        ) : (
-          <Table
-            size="small"
-            rowKey={(row) => row.order_id || `${row.side}-${row.price}-${row.amount}`}
-            dataSource={pendingOrders}
-            pagination={false}
-            scroll={{ x: compact ? 600 : 900 }}
-            expandable={compact ? {
-              expandedRowRender: (row) => <FactGrid items={[
-                { label: t('reason'), value: row.reason || '—' },
-                { label: t('orderId'), value: <CopyText value={row.order_id} className="activity-id-value" /> },
-              ]} />,
-              rowExpandable: (row) => Boolean(row.reason || row.order_id),
-            } : undefined}
-            locale={{ emptyText: <Empty description={ordersEmptyText} /> }}
-            columns={[
-              { title: t('side'), dataIndex: 'side' },
-              {
-                title: t('type'),
-                dataIndex: 'type',
-                render: (value, row) => (
-                  <Space size={4} wrap>
-                    <Tag>{value || '-'}</Tag>
-                    {row.raw_type && row.raw_type !== value ? <Text type="secondary">{row.raw_type}</Text> : null}
-                  </Space>
-                ),
-              },
-              { title: t('price'), dataIndex: 'price', render: (value) => <CopyNumber value={value} /> },
-              ...(!compact || pendingOrders.some((row) => row.trigger_price > 0) ? [{
-                title: t('triggerPrice'),
-                dataIndex: 'trigger_price',
-                render: (value) => (value > 0 ? <CopyNumber value={value} /> : '-'),
-              }] : []),
-              { title: t('amount'), dataIndex: 'amount', render: (value, row) => row.quantity_mode === 'all' ? exitQuantityLabel(row, 'amount', locale) : <CopyNumber value={value} /> },
-              ...(pendingOrders.some((row) => 'remaining' in row) ? [{ title: locale === 'zh' ? '剩余数量' : 'Remaining', render: (_, row) => exitQuantityLabel(row, 'remaining', locale) }] : []),
-              ...(!compact || pendingOrders.some((row) => row.take_profit) ? [{ title: 'TP', dataIndex: 'take_profit', render: (value) => (value ? <CopyNumber value={value} /> : '-') }] : []),
-              ...(!compact || pendingOrders.some((row) => row.stop_loss) ? [{ title: 'SL', dataIndex: 'stop_loss', render: (value) => (value ? <CopyNumber value={value} /> : '-') }] : []),
-              { title: t('status'), dataIndex: 'status', render: (value) => value || 'OPEN' },
-              ...(!compact ? [
-              { title: t('reason'), dataIndex: 'reason', width: 220, render: (value) => value || '-' },
-              { title: t('orderId'), dataIndex: 'order_id', render: (value) => <CopyText value={value} className="activity-id-value" /> },
-              ] : []),
-            ]}
-          />
-        )}
-      </Card>
-    </div>
+    <Card
+      className="panel-card"
+      title={`${t('pendingOrders')} · ${displayedChartSymbol || ''}${compact ? ` (${pendingOrders.length})` : ''}`}
+    >
+      {kline?.orders_complete === false ? (
+        <Alert
+          type="warning"
+          showIcon
+          title={
+            zh
+              ? '部分订单通道不可用，以下只展示已读取的挂单。'
+              : 'Some order channels are unavailable. Only retrieved orders are shown.'
+          }
+          style={{ marginBottom: 12 }}
+        />
+      ) : null}
+      {compact && !pendingOrders.length ? (
+        <Text type="secondary">{ordersEmptyText}</Text>
+      ) : isMobile ? (
+        <MobileRecordList
+          items={pendingOrders}
+          emptyText={ordersEmptyText}
+          renderItem={(row) => (
+            <Card
+              key={row.order_id || `${row.side}-${row.price}-${row.amount}`}
+              size="small"
+              className="dashboard-mobile-card"
+              title={row.side || '-'}
+              extra={<Tag>{row.type || '-'}</Tag>}
+            >
+              <FactGrid
+                items={[
+                  { label: t('price'), value: <CopyNumber value={row.price} /> },
+                  ...(row.trigger_price > 0 ? [{ label: t('triggerPrice'), value: <CopyNumber value={row.trigger_price} /> }] : []),
+                  {
+                    label: t('amount'),
+                    value: row.quantity_mode === 'all' ? exitQuantityLabel(row, 'amount', locale) : <CopyNumber value={row.amount} />,
+                  },
+                  ...('remaining' in row ? [{ label: zh ? '剩余数量' : 'Remaining', value: exitQuantityLabel(row, 'remaining', locale) }] : []),
+                  ...(row.take_profit ? [{ label: 'TP', value: <CopyNumber value={row.take_profit} /> }] : []),
+                  ...(row.stop_loss ? [{ label: 'SL', value: <CopyNumber value={row.stop_loss} /> }] : []),
+                  { label: t('status'), value: row.status || 'OPEN' },
+                  { label: t('reason'), value: row.reason || '-' },
+                  { label: t('orderId'), value: <CopyText value={row.order_id} className="activity-id-value" /> },
+                ]}
+              />
+            </Card>
+          )}
+        />
+      ) : (
+        <Table
+          size="small"
+          rowKey={(row) => row.order_id || `${row.side}-${row.price}-${row.amount}`}
+          dataSource={pendingOrders}
+          pagination={false}
+          scroll={{ x: compact ? 520 : 860 }}
+          expandable={
+            compact
+              ? {
+                  expandedRowRender: (row) => (
+                    <FactGrid
+                      items={[
+                        { label: t('reason'), value: row.reason || '—' },
+                        { label: t('orderId'), value: <CopyText value={row.order_id} className="activity-id-value" /> },
+                      ]}
+                    />
+                  ),
+                  rowExpandable: (row) => Boolean(row.reason || row.order_id),
+                }
+              : undefined
+          }
+          locale={{ emptyText: <Empty description={ordersEmptyText} /> }}
+          columns={[
+            { title: t('side'), dataIndex: 'side' },
+            {
+              title: t('type'),
+              dataIndex: 'type',
+              render: (value, row) => (
+                <Space size={4} wrap>
+                  <Tag>{value || '-'}</Tag>
+                  {row.raw_type && row.raw_type !== value ? <Text type="secondary">{row.raw_type}</Text> : null}
+                </Space>
+              ),
+            },
+            { title: t('price'), dataIndex: 'price', render: (value) => <CopyNumber value={value} /> },
+            ...(!compact || pendingOrders.some((row) => row.trigger_price > 0)
+              ? [{ title: t('triggerPrice'), dataIndex: 'trigger_price', render: (value) => (value > 0 ? <CopyNumber value={value} /> : '-') }]
+              : []),
+            {
+              title: t('amount'),
+              dataIndex: 'amount',
+              render: (value, row) =>
+                row.quantity_mode === 'all' ? exitQuantityLabel(row, 'amount', locale) : <CopyNumber value={value} />,
+            },
+            ...(pendingOrders.some((row) => 'remaining' in row)
+              ? [{ title: zh ? '剩余数量' : 'Remaining', render: (_, row) => exitQuantityLabel(row, 'remaining', locale) }]
+              : []),
+            ...(!compact || pendingOrders.some((row) => row.take_profit)
+              ? [{ title: 'TP', dataIndex: 'take_profit', render: (value) => (value ? <CopyNumber value={value} /> : '-') }]
+              : []),
+            ...(!compact || pendingOrders.some((row) => row.stop_loss)
+              ? [{ title: 'SL', dataIndex: 'stop_loss', render: (value) => (value ? <CopyNumber value={value} /> : '-') }]
+              : []),
+            { title: t('status'), dataIndex: 'status', render: (value) => value || 'OPEN' },
+            ...(!compact
+              ? [
+                  { title: t('reason'), dataIndex: 'reason', width: 220, render: (value) => value || '-' },
+                  { title: t('orderId'), dataIndex: 'order_id', render: (value) => <CopyText value={value} className="activity-id-value" /> },
+                ]
+              : []),
+          ]}
+        />
+      )}
+    </Card>
   );
 
   const recentOrdersPanel = (
     <Card className="panel-card" title={t('recentOrders')}>
-      <PaginatedOrderList orders={recentOrders} t={t} />
+      <OrderHistoryList orders={recentOrders} t={t} isMobile={isMobile} />
     </Card>
   );
 
@@ -746,41 +1131,159 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
     const urgentExecution = ['RUNNING', 'FAILED', 'INTERRUPTED'].includes(execution?.status);
     const chartState = workspace.sections?.chart;
     const refreshKey = workspace.refreshKey || agent.timestamp;
-    const confirmedEmpty = !spotMode && !activePositions.length && !pendingOrders.length && Boolean(workspace.position && workspace.kline)
-      && !positionUnavailable && kline.orders_complete !== false && !accountState?.error && !chartState?.error;
-    const accountContent = <>
-      {accountState?.error && <Alert type="warning" showIcon title={locale === 'zh' ? '账户更新失败，保留上次数据' : 'Account refresh failed; keeping previous data'} description={accountState.error} />}
-      {!workspace.position && accountState?.loading && <Card className="panel-card"><Text type="secondary"><Spin size="small" /> {locale === 'zh' ? '正在加载账户…' : 'Loading account…'}</Text></Card>}
-      {confirmedEmpty ? <div className="workspace-empty-line">{locale === 'zh' ? '当前空仓 · 无挂单' : 'No positions · No pending orders'}</div> : <>{workspace.position && positionPanel}{workspace.kline && ordersPanel}</>}
-      {authenticated && <TradeCallHistory pendingOnly compact configId={agent.config_id} refreshKey={refreshKey} />}
-    </>;
+    const confirmedEmpty =
+      !spotMode &&
+      !activePositions.length &&
+      !pendingOrders.length &&
+      Boolean(workspace.position && workspace.kline) &&
+      !positionUnavailable &&
+      kline.orders_complete !== false &&
+      !accountState?.error &&
+      !chartState?.error;
+
+    const accountContent = (
+      <>
+        {accountState?.error ? (
+          <Alert
+            type="warning"
+            showIcon
+            title={zh ? '账户更新失败，保留上次数据' : 'Account refresh failed; keeping previous data'}
+            description={accountState.error}
+          />
+        ) : null}
+        {!workspace.position && accountState?.loading ? (
+          <Card className="panel-card">
+            <Text type="secondary">
+              <Spin size="small" /> {zh ? '正在加载账户…' : 'Loading account…'}
+            </Text>
+          </Card>
+        ) : null}
+        {confirmedEmpty ? (
+          <div className="workspace-empty-line">{zh ? '当前空仓 · 无挂单' : 'No positions · No pending orders'}</div>
+        ) : (
+          <>
+            {workspace.position ? positionPanel : null}
+            {workspace.kline ? ordersPanel : null}
+          </>
+        )}
+        {authenticated ? <TradeCallHistory pendingOnly compact configId={agent.config_id} refreshKey={refreshKey} /> : null}
+      </>
+    );
+
+    const historyOptions = [
+      ...(authenticated
+        ? [
+            { value: 'positions', label: zh ? '持仓历史' : 'Positions' },
+            { value: 'operations', label: zh ? '操作记录' : 'Operations' },
+          ]
+        : []),
+      { value: 'orders', label: zh ? '订单记录' : 'Orders' },
+    ];
+
     return (
       <div className="agent-workspace-compact">
         <AgentQueuePanel agent={agent} locale={locale} />
-        {urgentExecution && <TaskExecutionPanel execution={execution} locale={locale} />}
-        <Tabs activeKey={activeView} onChange={setActiveView} items={[
-          { key: 'overview', label: locale === 'zh' ? '行情与持仓' : 'Market & Positions', children: <div className="agent-view-stack">
-            <div className="workbench-hero-grid">
-              <div className="workbench-chart-col">{chartPanel}</div>
-              <div className="workbench-dock-col">{accountContent}</div>
-            </div>
-            {authenticated && <TradeCallHistory compact configId={agent.config_id} refreshKey={refreshKey} />}
-          </div> },
-          { key: 'run', label: locale === 'zh' ? '决策与操作' : 'Decisions', children: <div className="agent-view-stack">{decisionPanel}</div> },
-          { key: 'memory', label: locale === 'zh' ? '策略与记忆' : 'Strategy & memory', children: <div className="agent-view-stack">{summaryPanel}{memoryPanel}
-            {shortMemories.length > 1 && <Card className="panel-card" title={locale === 'zh' ? '历史记忆版本' : 'Previous memory versions'}>{shortMemories.slice(1).map(memory => <details className="content-disclosure" key={memory.id || memory.bucket_start}><summary>{memory.created_at} · v{memory.version || '—'}</summary><div className="memory-reading"><MarkdownBlock content={memory.market_summary || ''} /></div><MemoryExecutionSnapshot memory={memory} authenticated={authenticated} locale={locale} /></details>)}</Card>}
-          </div> },
-          ...(authenticated ? [
-            { key: 'stats', label: locale === 'zh' ? '任务统计' : 'Statistics', children: <div className="agent-view-stack"><TaskStatistics configId={agent.config_id} mode={agent.mode} refreshKey={`${refreshKey}:${historyRevision}`} /></div> },
-          ] : []),
-          { key: 'history', label: locale === 'zh' ? '历史记录' : 'History', children: <Tabs className="workspace-history-tabs" defaultActiveKey={authenticated ? 'positions' : 'orders'} items={[
-            ...(authenticated ? [
-              { key: 'positions', label: locale === 'zh' ? '持仓历史' : 'Positions', children: <PositionHistory configId={agent.config_id} refreshKey={`${refreshKey}:${historyRevision}`} onMutate={() => setHistoryRevision((v) => v + 1)} /> },
-              { key: 'operations', label: locale === 'zh' ? '操作记录' : 'Operations', children: <TradeCallHistory configId={agent.config_id} refreshKey={refreshKey} /> },
-            ] : []),
-            { key: 'orders', label: locale === 'zh' ? '订单记录' : 'Orders', children: recentOrdersPanel },
-          ]} /> },
-        ]} />
+        {urgentExecution ? <TaskExecutionPanel execution={execution} locale={locale} /> : null}
+        <Tabs
+          activeKey={activeView}
+          onChange={setActiveView}
+          items={[
+            {
+              key: 'overview',
+              label: zh ? '行情与持仓' : 'Market & Positions',
+              children: (
+                <div className="workbench-hero-grid">
+                  <div className="workbench-chart-col">{chartPanel}</div>
+                  <div className="workbench-dock-col">{accountContent}</div>
+                </div>
+              ),
+            },
+            {
+              key: 'decisions',
+              label: zh ? '决策与记忆' : 'Decisions & Memory',
+              children: (
+                <div className="agent-view-stack">
+                  {decisionPanel}
+                  <div className="agent-strategy-memory-grid">
+                    {summaryPanel}
+                    {memoryPanel}
+                  </div>
+                  {shortMemories.length > 1 ? (
+                    <details className="content-disclosure surface-card" style={{ padding: '10px 16px' }}>
+                      <summary>
+                        {zh
+                          ? `历史记忆版本 (${shortMemories.length - 1})`
+                          : `Previous memory versions (${shortMemories.length - 1})`}
+                      </summary>
+                      <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                        {shortMemories.slice(1).map((memory) => (
+                          <details className="content-disclosure" key={memory.id || memory.bucket_start}>
+                            <summary>
+                              {memory.created_at} · v{memory.version || '—'}
+                            </summary>
+                            <div className="memory-reading">
+                              <MarkdownBlock content={memory.market_summary || ''} />
+                            </div>
+                            <MemoryExecutionSnapshot
+                              memory={memory}
+                              authenticated={authenticated}
+                              locale={locale}
+                            />
+                          </details>
+                        ))}
+                      </Space>
+                    </details>
+                  ) : null}
+                </div>
+              ),
+            },
+            {
+              key: 'history',
+              label: zh ? '历史与订单' : 'History & Orders',
+              children: (
+                <div className="agent-view-stack">
+                  {historyOptions.length > 1 ? (
+                    <div className="workspace-history-bar">
+                      <Segmented
+                        value={effectiveHistoryView}
+                        onChange={setHistorySubView}
+                        options={historyOptions}
+                      />
+                    </div>
+                  ) : null}
+                  {effectiveHistoryView === 'positions' && authenticated ? (
+                    <PositionHistory
+                      configId={agent.config_id}
+                      refreshKey={`${refreshKey}:${historyRevision}`}
+                      onMutate={() => setHistoryRevision((v) => v + 1)}
+                    />
+                  ) : effectiveHistoryView === 'operations' && authenticated ? (
+                    <TradeCallHistory configId={agent.config_id} refreshKey={refreshKey} />
+                  ) : (
+                    recentOrdersPanel
+                  )}
+                </div>
+              ),
+            },
+            ...(authenticated
+              ? [
+                  {
+                    key: 'stats',
+                    label: zh ? '绩效统计' : 'Statistics',
+                    children: (
+                      <div className="agent-view-stack">
+                        <TaskStatistics
+                          configId={agent.config_id}
+                          mode={agent.mode}
+                          refreshKey={`${refreshKey}:${historyRevision}`}
+                        />
+                      </div>
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
       </div>
     );
   }
@@ -789,10 +1292,15 @@ export function WorkspacePanel({ compact = false, workspace, timeframe, setTimef
     <Space direction="vertical" size="large" style={{ width: '100%' }}>
       <AgentQueuePanel agent={agent} locale={locale} />
       {chartPanel}
-      {decisionPanel}{summaryPanel}
+      {decisionPanel}
+      {summaryPanel}
       {positionPanel}
-      {authenticated ? <TaskStatistics key={agent.config_id} mode={agent.mode} configId={agent.config_id} refreshKey={agent.timestamp} /> : null}
-      {memoryPanel}{ordersPanel}{recentOrdersPanel}
+      {authenticated ? (
+        <TaskStatistics key={agent.config_id} mode={agent.mode} configId={agent.config_id} refreshKey={agent.timestamp} />
+      ) : null}
+      {memoryPanel}
+      {ordersPanel}
+      {recentOrdersPanel}
     </Space>
   );
 }
@@ -814,12 +1322,14 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
   const reviewSequence = useRef(0);
   const [form] = Form.useForm();
 
-  useEffect(() => () => { ++reviewSequence.current; }, []);
+  useEffect(() => () => {
+    ++reviewSequence.current;
+  }, []);
 
   const configOptions = useMemo(
     () => [
       { label: 'ALL', value: 'ALL' },
-      ...((dashboard?.agent_summaries || []).map((agent) => ({ label: agent.config_id, value: agent.config_id }))),
+      ...(dashboard?.agent_summaries || []).map((agent) => ({ label: agent.config_id, value: agent.config_id })),
     ],
     [dashboard],
   );
@@ -853,7 +1363,10 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
       setRows([]);
       loadRows(next);
     }, 0);
-    return () => { window.clearTimeout(timer); requestIdRef.current += 1; };
+    return () => {
+      window.clearTimeout(timer);
+      requestIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dashboard?.current_symbol]);
 
@@ -880,8 +1393,13 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
       const { data } = await api.put('/history/short-memories', saved, { timeout: 30000 });
       if (data.success !== true) throw new Error(data.message || 'Memory save was not confirmed');
       ++requestIdRef.current;
-      setRows((previous) => previous.map((row) => row.config_id === saved.config_id && row.bucket_start === saved.bucket_start
-        ? { ...row, market_summary: saved.market_summary } : row));
+      setRows((previous) =>
+        previous.map((row) =>
+          row.config_id === saved.config_id && row.bucket_start === saved.bucket_start
+            ? { ...row, market_summary: saved.market_summary }
+            : row,
+        ),
+      );
       setModalOpen(false);
       message.success(t('saved'));
       window.dispatchEvent(new Event('crypto-agent-dashboard-refresh'));
@@ -934,16 +1452,37 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
       const { data } = await api.post('/history/short-memories/generate', { config_id: configId });
       if (sequence !== reviewSequence.current) return;
       const status = data.review_status;
-      const result = status === 'partial'
-        ? { type: 'warning', title: zh ? '规则操作已有回执；记忆整理未完成，旧记忆保留。' : 'Rule operations returned receipts, but memory consolidation did not finish. Previous memory was preserved.' }
-        : status === 'unchanged'
-          ? { type: 'info', title: zh ? '本窗口无新增证据，沿用已有记忆。' : 'No new evidence for this window. Existing memory is retained.' }
-          : status === 'completed' && data.generated
-            ? { type: 'success', title: zh ? '短期动态记忆已更新。' : 'Short-term memory updated.' }
-            : { type: 'error', title: zh ? '复盘未完成，未生成新记忆。' : 'Review did not complete; no new memory was generated.' };
+      const result =
+        status === 'partial'
+          ? {
+              type: 'warning',
+              title: zh
+                ? '规则操作已有回执；记忆整理未完成，旧记忆保留。'
+                : 'Rule operations returned receipts, but memory consolidation did not finish. Previous memory was preserved.',
+            }
+          : status === 'unchanged'
+            ? {
+                type: 'info',
+                title: zh
+                  ? '本窗口无新增证据，沿用已有记忆。'
+                  : 'No new evidence for this window. Existing memory is retained.',
+              }
+            : status === 'completed' && data.generated
+              ? { type: 'success', title: zh ? '短期动态记忆已更新。' : 'Short-term memory updated.' }
+              : {
+                  type: 'error',
+                  title: zh ? '复盘未完成，未生成新记忆。' : 'Review did not complete; no new memory was generated.',
+                };
       setReviewResult({ ...result, configId, error: data.error || '', receipts: data.rule_receipts || [] });
     } catch (err) {
-      if (sequence === reviewSequence.current) setReviewResult({ type: 'error', title: zh ? '复盘请求失败，以下仍显示已有记忆。' : 'Review request failed. Existing memory is shown below.', configId, error: err.message, receipts: [] });
+      if (sequence === reviewSequence.current)
+        setReviewResult({
+          type: 'error',
+          title: zh ? '复盘请求失败，以下仍显示已有记忆。' : 'Review request failed. Existing memory is shown below.',
+          configId,
+          error: err.message,
+          receipts: [],
+        });
     } finally {
       reviewInFlight.current = false;
       if (sequence === reviewSequence.current) {
@@ -954,7 +1493,11 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
   };
 
   return (
-    <Card className={embedded ? 'memory-inner-card' : 'panel-card'} title={embedded ? null : t('shortMemories')} bordered={!embedded}>
+    <Card
+      className={embedded ? 'memory-inner-card' : 'panel-card'}
+      title={embedded ? null : t('shortMemories')}
+      variant={embedded ? 'borderless' : 'outlined'}
+    >
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
         <Space className="memory-toolbar" wrap>
           <Select
@@ -989,12 +1532,23 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
               loadRows(next);
             }}
           />
-          <Button onClick={() => loadRows()} loading={loading}>{t('refresh')}</Button>
+          <Button onClick={() => loadRows()} loading={loading}>
+            {t('refresh')}
+          </Button>
           {authenticated ? (
             <>
-              <Button type="primary" onClick={reviewMemory} loading={reviewing} disabled={!filter.config_id || filter.config_id === 'ALL'}>{locale === 'zh' ? '复盘并整理' : 'Review and consolidate'}</Button>
+              <Button
+                type="primary"
+                onClick={reviewMemory}
+                loading={reviewing}
+                disabled={!filter.config_id || filter.config_id === 'ALL'}
+              >
+                {locale === 'zh' ? '复盘并整理' : 'Review and consolidate'}
+              </Button>
               <Popconfirm title={t('confirmDelete')} onConfirm={deleteSelected} disabled={!selectedRowKeys.length}>
-                <Button danger disabled={!selectedRowKeys.length}>{t('deleteSelected')}</Button>
+                <Button danger disabled={!selectedRowKeys.length}>
+                  {t('deleteSelected')}
+                </Button>
               </Popconfirm>
               <Popconfirm title={t('confirmDelete')} onConfirm={deleteFiltered}>
                 <Button danger>{t('deleteFiltered')}</Button>
@@ -1002,17 +1556,57 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
             </>
           ) : null}
         </Space>
-        {authenticated ? <Text type="secondary">{locale === 'zh' ? '每次运行后结合前 4 小时摘要更新短期记忆，选择任务可手动整理。' : 'Memory refreshes after each run using the previous four hours. Select a task to refresh manually.'}</Text> : null}
-        {authenticated && filter.config_id && filter.config_id !== 'ALL'
-          ? <DecisionMemoryStatus key={filter.config_id} configId={filter.config_id} refreshKey={rows} locale={locale} /> : null}
-        {authenticated && reviewResult ? <Alert type={reviewResult.type} showIcon title={`${reviewResult.configId} · ${reviewResult.title}`} description={<Space direction="vertical" style={{ width: '100%' }}>{reviewResult.error ? <Text>{reviewResult.error}</Text> : null}{reviewResult.receipts.length ? <details><summary>{locale === 'zh' ? '规则工具回执' : 'Rule tool receipts'} ({reviewResult.receipts.length})</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 300, overflow: 'auto', fontSize: 12 }}>{JSON.stringify(reviewResult.receipts, null, 2)}</pre></details> : null}</Space>} /> : null}
+        {authenticated ? (
+          <Text type="secondary">
+            {locale === 'zh'
+              ? '每次运行后结合前 4 小时摘要更新短期记忆，选择任务可手动整理。'
+              : 'Memory refreshes after each run using the previous four hours. Select a task to refresh manually.'}
+          </Text>
+        ) : null}
+        {authenticated && filter.config_id && filter.config_id !== 'ALL' ? (
+          <DecisionMemoryStatus key={filter.config_id} configId={filter.config_id} refreshKey={rows} locale={locale} />
+        ) : null}
+        {authenticated && reviewResult ? (
+          <Alert
+            type={reviewResult.type}
+            showIcon
+            title={`${reviewResult.configId} · ${reviewResult.title}`}
+            description={
+              <Space direction="vertical" style={{ width: '100%' }}>
+                {reviewResult.error ? <Text>{reviewResult.error}</Text> : null}
+                {reviewResult.receipts.length ? (
+                  <details>
+                    <summary>
+                      {locale === 'zh' ? '规则工具回执' : 'Rule tool receipts'} ({reviewResult.receipts.length})
+                    </summary>
+                    <pre
+                      style={{
+                        whiteSpace: 'pre-wrap',
+                        overflowWrap: 'anywhere',
+                        maxHeight: 300,
+                        overflow: 'auto',
+                        fontSize: 12,
+                      }}
+                    >
+                      {JSON.stringify(reviewResult.receipts, null, 2)}
+                    </pre>
+                  </details>
+                ) : null}
+              </Space>
+            }
+          />
+        ) : null}
         <Table
           size="small"
           rowKey={rowKey}
-          rowSelection={authenticated ? {
-            selectedRowKeys,
-            onChange: setSelectedRowKeys,
-          } : undefined}
+          rowSelection={
+            authenticated
+              ? {
+                  selectedRowKeys,
+                  onChange: setSelectedRowKeys,
+                }
+              : undefined
+          }
           dataSource={rows}
           loading={loading}
           scroll={{ x: 1040 }}
@@ -1021,19 +1615,57 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
             expandedRowRender: (row) => (
               <Space direction="vertical" style={{ width: '100%' }}>
                 <MarkdownBlock content={row.market_summary || ''} />
-                {!!row.source_summary_ids?.length && <Text type="secondary">{locale === 'zh' ? '来源摘要：' : 'Source summaries: '}{row.source_summary_ids.join(', ')}</Text>}
-                <MemoryExecutionSnapshot key={`${row.config_id}:${row.bucket_start}`} memory={row} authenticated={authenticated} locale={locale}
-                  onCleared={({ config_id, bucket_start }) => setRows((current) => current.map((item) =>
-                    item.config_id === config_id && item.bucket_start === bucket_start ? { ...item, position_summary: '' } : item))} />
+                {!!row.source_summary_ids?.length && (
+                  <Text type="secondary">
+                    {locale === 'zh' ? '来源摘要：' : 'Source summaries: '}
+                    {row.source_summary_ids.join(', ')}
+                  </Text>
+                )}
+                <MemoryExecutionSnapshot
+                  key={`${row.config_id}:${row.bucket_start}`}
+                  memory={row}
+                  authenticated={authenticated}
+                  locale={locale}
+                  onCleared={({ config_id, bucket_start }) =>
+                    setRows((current) =>
+                      current.map((item) =>
+                        item.config_id === config_id && item.bucket_start === bucket_start
+                          ? { ...item, position_summary: '' }
+                          : item,
+                      ),
+                    )
+                  }
+                />
               </Space>
             ),
           }}
           columns={[
-            { title: locale === 'zh' ? '窗口开始' : 'Window start', dataIndex: 'bucket_start', width: 170, render: (value,row) => row.window_start || value },
-            { title: t('end'), dataIndex: 'bucket_end', width: 170, responsive: ['lg'], render: (value,row) => row.window_end || value },
-            { title: locale === 'zh' ? '版本' : 'Version', dataIndex: 'version', width: 80, render: (value) => value ? `v${value}` : '—' },
+            {
+              title: locale === 'zh' ? '窗口开始' : 'Window start',
+              dataIndex: 'bucket_start',
+              width: 170,
+              render: (value, row) => row.window_start || value,
+            },
+            {
+              title: t('end'),
+              dataIndex: 'bucket_end',
+              width: 170,
+              responsive: ['lg'],
+              render: (value, row) => row.window_end || value,
+            },
+            {
+              title: locale === 'zh' ? '版本' : 'Version',
+              dataIndex: 'version',
+              width: 80,
+              render: (value) => (value ? `v${value}` : '—'),
+            },
             { title: t('symbol'), dataIndex: 'symbol', width: 130, responsive: ['md'] },
-            { title: t('configColumn'), dataIndex: 'config_id', width: 180, render: (value) => <Tag>{value}</Tag> },
+            {
+              title: t('configColumn'),
+              dataIndex: 'config_id',
+              width: 180,
+              render: (value) => <Tag>{value}</Tag>,
+            },
             { title: t('sources'), dataIndex: 'source_count', width: 90, responsive: ['lg'] },
             { title: t('created'), dataIndex: 'created_at', width: 170, responsive: ['lg'] },
             authenticated
@@ -1050,14 +1682,16 @@ export function ShortMemoryPanel({ dashboard, authenticated, embedded = false })
         title={t('shortMemories')}
         open={modalOpen}
         onOk={saveMemory}
-        onCancel={() => { if (!saving) setModalOpen(false); }}
+        onCancel={() => {
+          if (!saving) setModalOpen(false);
+        }}
         confirmLoading={saving}
         okButtonProps={{ disabled: !authenticated }}
         cancelButtonProps={{ disabled: saving }}
         width={760}
         okText={t('save')}
       >
-        {saveError && <Alert type="error" showIcon title={saveError} />}
+        {saveError ? <Alert type="error" showIcon title={saveError} /> : null}
         <Form form={form} layout="vertical">
           <Form.Item label={t('marketDecision')} name="market_summary">
             <TextArea rows={10} />

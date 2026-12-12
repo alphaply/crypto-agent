@@ -1,12 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Card, Empty, Grid, Pagination, Select, Skeleton, Space, Statistic, Tag, Typography } from 'antd';
+import { Alert, Card, Empty, Grid, Pagination, Select, Skeleton, Tag } from 'antd';
 import EquityCompareChart from '../components/EquityCompareChart';
 import MarkdownBlock from '../components/MarkdownBlock';
 import { api } from '../lib/api';
 import { usePreferences } from '../app/usePreferences';
 import './DashboardPage.css';
 
-const { Title, Paragraph } = Typography;
 const { useBreakpoint } = Grid;
 
 function HistoryReview({ record, defaultOpen = false, locale }) {
@@ -22,19 +21,25 @@ function HistoryReview({ record, defaultOpen = false, locale }) {
             {record.timeframe ? <Tag>{record.timeframe}</Tag> : null}
           </span>
         </span>
-        <span className="history-review-preview">{preview.slice(0, 180)}{preview.length > 180 ? '…' : ''}</span>
+        <span className="history-review-preview">
+          {preview.slice(0, 180)}
+          {preview.length > 180 ? '…' : ''}
+        </span>
         <span className="history-review-toggle">
           <span className="when-collapsed">{locale === 'zh' ? '查看复盘' : 'Read review'}</span>
           <span className="when-expanded">{locale === 'zh' ? '收起复盘' : 'Collapse review'}</span>
         </span>
       </summary>
-      <div className="history-review-content"><MarkdownBlock content={record.content || ''} /></div>
+      <div className="history-review-content">
+        <MarkdownBlock content={record.content || ''} />
+      </div>
     </details>
   );
 }
 
 export default function HistoryPage() {
   const { t, locale, selectedSymbol, setSelectedSymbol } = usePreferences();
+  const zh = locale === 'zh';
   const screens = useBreakpoint();
   const isMobile = !screens.md;
   const [payload, setPayload] = useState(null);
@@ -67,9 +72,7 @@ export default function HistoryPage() {
             compare_ids: compareIds.join(','),
           },
         });
-        if (!mounted) {
-          return;
-        }
+        if (!mounted) return;
         if (nextSymbol && nextSymbol !== selectedSymbol) {
           setSelectedSymbol(nextSymbol);
         }
@@ -83,13 +86,9 @@ export default function HistoryPage() {
           return filtered.length === prev.length ? prev : filtered;
         });
       } catch (err) {
-        if (mounted) {
-          setError(err.message || 'Failed to load history');
-        }
+        if (mounted) setError(err.message || 'Failed to load history');
       } finally {
-        if (mounted) {
-          setLoading(false);
-        }
+        if (mounted) setLoading(false);
       }
     }
     load();
@@ -104,7 +103,9 @@ export default function HistoryPage() {
   const groupedSummaries = useMemo(() => {
     if (compareIds.length < 2 || isMobile) return null;
     const groups = {};
-    compareIds.forEach((id) => { groups[id] = []; });
+    compareIds.forEach((id) => {
+      groups[id] = [];
+    });
     summaries.forEach((record) => {
       const key = record.config_id;
       if (groups[key]) groups[key].push(record);
@@ -113,139 +114,133 @@ export default function HistoryPage() {
   }, [compareIds, summaries, isMobile]);
 
   const totalPnl = Number(payload?.history?.pnl_stats?.total_pnl || 0);
-  const pnlColor = totalPnl > 0 ? 'var(--success)' : totalPnl < 0 ? 'var(--danger)' : undefined;
+  const pnlClass = totalPnl > 0 ? 'ds-value-positive' : totalPnl < 0 ? 'ds-value-negative' : '';
 
   return (
     <div className="boxed-page history-page">
-      <Space direction="vertical" size="large" style={{ width: '100%' }}>
-        <Card className="admin-hero frontstage-hero-card">
-          <Space className="admin-hero__inner history-toolbar" align="start" wrap>
-            <div>
-              <span className="frontstage-eyebrow">{locale === 'zh' ? '历史复盘' : 'PERFORMANCE HISTORY'}</span>
-              <Title level={2} style={{ margin: '2px 0 6px' }}>
-                {t('history')}
-              </Title>
-              <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                {t('historyPageDesc')}
-              </Paragraph>
-            </div>
-            <div className="history-filter-grid">
-              <label className="form-field">
-                <span>{locale === 'zh' ? '复盘任务' : 'Review task'}</span>
-                <Select
-                  aria-label={locale === 'zh' ? '复盘任务' : 'Review task'}
-                  value={configId}
-                  options={[
-                    { label: locale === 'zh' ? '全部任务' : 'All tasks', value: 'ALL' },
-                    ...((payload?.history?.active_agents || []).map((item) => ({ label: item, value: item })) || []),
-                  ]}
-                  onChange={(value) => {
-                    setPage(1);
-                    setConfigId(value);
-                  }}
-                />
-              </label>
-              <label className="form-field">
-                <span>{locale === 'zh' ? '对比任务' : 'Compare tasks'}</span>
-                <Select
-                  mode="multiple"
-                  aria-label={locale === 'zh' ? '对比任务' : 'Compare tasks'}
-                  maxTagCount="responsive"
-                  allowClear
-                  value={compareIds}
-                  options={((payload?.history?.compare_candidates || []).map((item) => ({
-                    label: `${item.label || item.config_id} · ${item.mode || '-'}`,
-                    value: item.config_id,
-                  })) || [])}
-                  onChange={changeCompareIds}
-                  placeholder={t('compare')}
-                />
-              </label>
-            </div>
-          </Space>
+      <div className="page-header" style={{ marginBottom: 0 }}>
+        <div className="page-header__main">
+          <h1 className="page-header__title">{t('history')}</h1>
+        </div>
+        <div className="history-header-controls">
+          <Select
+            size="small"
+            aria-label={zh ? '复盘任务' : 'Review task'}
+            value={configId}
+            options={[
+              { label: zh ? '全部任务' : 'All tasks', value: 'ALL' },
+              ...((payload?.history?.active_agents || []).map((item) => ({ label: item, value: item })) || []),
+            ]}
+            onChange={(value) => {
+              setPage(1);
+              setConfigId(value);
+            }}
+          />
+          <Select
+            size="small"
+            mode="multiple"
+            aria-label={zh ? '对比任务' : 'Compare tasks'}
+            maxTagCount="responsive"
+            allowClear
+            value={compareIds}
+            options={
+              (payload?.history?.compare_candidates || []).map((item) => ({
+                label: `${item.label || item.config_id} · ${item.mode || '-'}`,
+                value: item.config_id,
+              })) || []
+            }
+            onChange={changeCompareIds}
+            placeholder={zh ? '选择对比任务' : 'Compare tasks'}
+          />
+        </div>
+      </div>
+
+      {error ? <Alert type="error" title={error} showIcon /> : null}
+
+      {loading ? (
+        <Card className="panel-card">
+          <Skeleton active paragraph={{ rows: 5 }} />
         </Card>
+      ) : null}
 
-        {error ? <Alert type="error" message={error} showIcon /> : null}
-
-        {loading ? (
-          <Card className="panel-card">
-            <Skeleton active paragraph={{ rows: 5 }} />
-          </Card>
-        ) : null}
-
-        {!loading && payload?.history ? (
-          <>
-            <div className="metric-grid">
-              <Card className="panel-card metric-card">
-                <Statistic title={t('totalTrades')} value={payload.history.pnl_stats?.total_trades || 0} />
-              </Card>
-              <Card className="panel-card metric-card">
-                <Statistic
-                  title={t('totalPnl')}
-                  value={totalPnl}
-                  precision={2}
-                  valueStyle={pnlColor ? { color: pnlColor } : undefined}
-                />
-              </Card>
-              <Card className="panel-card metric-card">
-                <Statistic title={t('winRate')} suffix="%" value={payload.history.pnl_stats?.win_rate || 0} precision={2} />
-              </Card>
-              <Card className="panel-card metric-card">
-                <Statistic title={t('symbolMode')} value={payload.history.agent_mode || '-'} />
-              </Card>
+      {!loading && payload?.history ? (
+        <>
+          <section className="kpi-grid">
+            <div className="kpi-tile">
+              <span className="kpi-tile__label">{t('totalTrades')}</span>
+              <span className="kpi-tile__value">{payload.history.pnl_stats?.total_trades || 0}</span>
             </div>
+            <div className="kpi-tile">
+              <span className="kpi-tile__label">{t('totalPnl')}</span>
+              <span className={`kpi-tile__value ${pnlClass}`}>
+                {totalPnl >= 0 ? `+${totalPnl.toFixed(2)}` : totalPnl.toFixed(2)}
+              </span>
+            </div>
+            <div className="kpi-tile">
+              <span className="kpi-tile__label">{t('winRate')}</span>
+              <span className="kpi-tile__value">
+                {Number(payload.history.pnl_stats?.win_rate || 0).toFixed(2)}%
+              </span>
+            </div>
+            <div className="kpi-tile">
+              <span className="kpi-tile__label">{t('symbolMode')}</span>
+              <span className="kpi-tile__value">{payload.history.agent_mode || '—'}</span>
+            </div>
+          </section>
 
-            <Card className="panel-card" title={t('equityCompare')}>
-              <EquityCompareChart series={compareSeries} selectedIds={compareIds} onSelectedIdsChange={changeCompareIds} />
-            </Card>
-
-            <Card className="panel-card history-review-card" title={t('historyReview')}>
-              {summaries.length ? (
-                groupedSummaries ? (
-                  <div
-                    className="history-compare-grid"
-                    style={{ gridTemplateColumns: `repeat(${Math.min(compareIds.length, 3)}, 1fr)` }}
-                  >
-                    {compareIds.map((cid) => (
-                      <div key={cid} className="history-compare-col">
-                        <div className="history-compare-col-header">
-                          <Tag color="blue">{cid}</Tag>
-                        </div>
-                        {(groupedSummaries[cid] || []).length ? (
-                          (groupedSummaries[cid] || []).map((record, index) => (
-                            <HistoryReview key={record.id} record={record} defaultOpen={index === 0} locale={locale} />
-                          ))
-                        ) : (
-                          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('noData')} />
-                        )}
+          {/* First-screen priority: Historical Review List comes BEFORE Equity Compare Chart */}
+          <Card className="panel-card" title={t('historyReview')}>
+            {summaries.length ? (
+              groupedSummaries ? (
+                <div
+                  className="history-compare-grid"
+                  style={{ gridTemplateColumns: `repeat(${Math.min(compareIds.length, 3)}, 1fr)` }}
+                >
+                  {compareIds.map((cid) => (
+                    <div key={cid} className="history-compare-col">
+                      <div className="history-compare-col-header">
+                        <Tag color="blue">{cid}</Tag>
                       </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="history-review-list">
-                    {summaries.map((record, index) => (
-                      <HistoryReview key={record.id} record={record} defaultOpen={index === 0} locale={locale} />
-                    ))}
-                  </div>
-                )
+                      {(groupedSummaries[cid] || []).length ? (
+                        (groupedSummaries[cid] || []).map((record, index) => (
+                          <HistoryReview key={record.id} record={record} defaultOpen={index === 0} locale={locale} />
+                        ))
+                      ) : (
+                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('noData')} />
+                      )}
+                    </div>
+                  ))}
+                </div>
               ) : (
-                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('emptyHistory')} />
-              )}
-              <div className="history-pagination">
-                <Pagination
-                  current={payload.history.current_page}
-                  total={payload.history.total_count}
-                  pageSize={20}
-                  onChange={setPage}
-                  showSizeChanger={false}
-                  simple={isMobile}
-                  hideOnSinglePage={false}
-                />
-              </div>
-            </Card>
-          </>
-        ) : null}
-      </Space>
+                <div className="history-review-list">
+                  {summaries.map((record, index) => (
+                    <HistoryReview key={record.id} record={record} defaultOpen={index === 0} locale={locale} />
+                  ))}
+                </div>
+              )
+            ) : (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('emptyHistory')} />
+            )}
+            <div className="history-pagination" style={{ marginTop: 12 }}>
+              <Pagination
+                size="small"
+                current={payload.history.current_page}
+                total={payload.history.total_count}
+                pageSize={20}
+                onChange={setPage}
+                showSizeChanger={false}
+                simple={isMobile}
+                hideOnSinglePage={false}
+              />
+            </div>
+          </Card>
+
+          <details className="content-disclosure dashboard-prediction-disclosure">
+            <summary>{t('equityCompare')}</summary>
+            <EquityCompareChart series={compareSeries} selectedIds={compareIds} onSelectedIdsChange={changeCompareIds} />
+          </details>
+        </>
+      ) : null}
     </div>
   );
 }

@@ -1,0 +1,155 @@
+/* Single source of truth for Light & Dark design tokens. */
+
+:root {
+  color-scheme: light;
+
+  /* 1. Canvas & Surface hierarchy */
+  --bg-canvas: #f5f7fa;
+  --bg-base: var(--bg-canvas);
+  --bg-surface: #ffffff;
+  --bg-surface-strong: #f8fafc;
+  --bg-subtle: #f1f5f9;
+  --bg-elevated: #ffffff;
+  --bg-hover: #e9eff6;
+  --bg-inset: #eef2f7;
+
+  /* 2. Borders */
+  --border-subtle: #eef2f6;
+  --border-soft: #e2e8f0;
+  --border-strong: #cbd5e1;
+
+  /* 3. Text */
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  /* 4. Brand Accent */
+  --accent: #2563eb;
+  --primary: var(--accent);
+  --accent-strong: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.09);
+  --accent-ring: rgba(37, 99, 235, 0.24);
+
+  /* 5. Paper & Operational Three-State Semantic Tokens */
+  --status-active: #15803d;
+  --status-active-bg: rgba(22, 163, 74, 0.10);
+  --status-active-border: rgba(22, 163, 74, 0.28);
+
+  --status-restricted: #b45309;
+  --status-restricted-bg: rgba(217, 119, 6, 0.11);
+  --status-restricted-border: rgba(217, 119, 6, 0.34);
+
+  --status-bankrupt: #b91c1c;
+  --status-bankrupt-bg: rgba(220, 38, 38, 0.10);
+  --status-bankrupt-border: rgba(220, 38, 38, 0.32);
+
+  /* 6. Financial PnL & Alerts */
+  --success: #16a34a;
+  --success-soft: rgba(22, 163, 74, 0.10);
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.11);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.10);
+  --info: #0284c7;
+  --info-soft: rgba(2, 132, 199, 0.10);
+
+  /* 7. Chat Bubble Surfaces */
+  --bg-chat-user: #dbeafe;
+  --bg-chat-assistant: #ffffff;
+  --bg-chat-tool: #f0f6ff;
+
+  /* 8. Spacing / Radius / Layout / Type Scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-panel: 12px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 220px;
+  --sidebar-rail-width: 64px;
+  --topbar-height: 52px;
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13.5px;
+  --text-md: 15px;
+  --text-lg: 18px;
+  --text-xl: 22px;
+  --text-2xl: 26px;
+
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06);
+  --shadow-soft: var(--shadow-sm);
+  --shadow-md: 0 6px 18px rgba(15, 23, 42, 0.08);
+  --shadow-float: 0 8px 24px rgba(15, 23, 42, 0.10);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-canvas: #0b1019;
+  --bg-base: var(--bg-canvas);
+  --bg-surface: #111827;
+  --bg-surface-strong: #151e2e;
+  --bg-subtle: #182234;
+  --bg-elevated: #1b263b;
+  --bg-hover: #212e45;
+  --bg-inset: #0e1522;
+
+  --border-subtle: #1b2638;
+  --border-soft: #243247;
+  --border-strong: #364966;
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #b8c5d9;
+  --text-muted: #7f92ad;
+
+  --accent: #3b82f6;
+  --primary: var(--accent);
+  --accent-strong: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-ring: rgba(96, 165, 250, 0.30);
+
+  --status-active: #4ade80;
+  --status-active-bg: rgba(34, 197, 94, 0.15);
+  --status-active-border: rgba(74, 222, 128, 0.34);
+
+  --status-restricted: #fbbf24;
+  --status-restricted-bg: rgba(245, 158, 11, 0.16);
+  --status-restricted-border: rgba(251, 191, 36, 0.38);
+
+  --status-bankrupt: #f87171;
+  --status-bankrupt-bg: rgba(239, 68, 68, 0.16);
+  --status-bankrupt-border: rgba(248, 113, 113, 0.38);
+
+  --success: #22c55e;
+  --success-soft: rgba(34, 197, 94, 0.15);
+  --warning: #f59e0b;
+  --warning-soft: rgba(245, 158, 11, 0.16);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.15);
+
+  --bg-chat-user: #1b3661;
+  --bg-chat-assistant: #111827;
+  --bg-chat-tool: #142742;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.30);
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.34);
+  --shadow-soft: var(--shadow-sm);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.42);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.48);
+}

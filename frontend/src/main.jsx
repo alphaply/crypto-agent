@@ -22,13 +22,22 @@ function ConfiguredApp() {
         algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         token: {
           borderRadius: 8,
-          colorPrimary: '#2563eb',
-          colorBgLayout: isDark ? '#0b0f17' : '#f6f8fb',
-          colorBorderSecondary: isDark ? '#263142' : '#e5e7eb',
+          colorPrimary: isDark ? '#3b82f6' : '#2563eb',
+          colorBgLayout: isDark ? '#0b1019' : '#f5f7fa',
+          colorBgContainer: isDark ? '#111827' : '#ffffff',
+          colorBorderSecondary: isDark ? '#243247' : '#e2e8f0',
           fontFamily: 'var(--font-sans)',
           fontFamilyCode: 'var(--font-mono)',
         },
         components: {
+          Card: {
+            paddingLG: 16,
+            headerHeightSM: 42,
+          },
+          Table: {
+            cellPaddingBlockSM: 9,
+            cellPaddingInlineSM: 10,
+          },
           Switch: {
             handleWidth: 14,
             trackPadding: 2,
