@@ -69,6 +69,9 @@ def _enqueue_news(config: dict, rule, rule_key: str, now, name: str, owner: str,
             conn.execute('UPDATE shared_pipeline_state SET payload_json=%s WHERE name=%s AND lease_owner=%s',
                          (json.dumps(updated, ensure_ascii=False), name, owner))
         conn.commit()
+        if accepted:
+            from backend.app.core.scheduler import _queue_wakeup
+            _queue_wakeup.set()
         return accepted
 
 

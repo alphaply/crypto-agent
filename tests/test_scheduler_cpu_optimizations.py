@@ -184,3 +184,69 @@ def test_protection_tick_returns_active_flag(monkeypatch):
 
     active_rows[0] = [{'rowid': 1, 'config_id': 'cfg-1', 'state': 'ACTIVE', 'updated_at': 0}]
     assert scheduler.protection_tick() is True
+
+
+def test_idle_strategy_uses_local_balance_and_refreshes_only_when_due(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from backend import database
+    from backend.app.services import dashboard_observations
+    now = [50]
+    cfg = dict(config_id='idle', symbol='ETH/USDT', mode='STRATEGY')
+    monkeypatch.setattr(scheduler, '_strategy_snapshots', {})
+    monkeypatch.setattr(scheduler, 'time', SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    monkeypatch.setattr(scheduler, '_mock_active', lambda *args: set())
+    monkeypatch.setattr(database, 'get_db_conn', nullcontext)
+    account = {'balance': 42}
+    monkeypatch.setattr(database, 'get_mock_account', lambda *args: account)
+    monkeypatch.setattr(database, 'get_filled_mock_positions', lambda *args: [])
+    monkeypatch.setattr(dashboard_observations, 'observe', Mock())
+    market = Mock()
+    write = Mock()
+    monkeypatch.setattr(scheduler, 'MarketTool', market)
+    monkeypatch.setattr(database, 'save_mock_equity_snapshot', write)
+    for now[0] in (50, 110, 170, 230, 290, 350):
+        scheduler._run_config_maintenance(cfg)
+    market.assert_not_called()
+    assert write.call_count == 2
+    account['balance'] += 2
+    scheduler._run_config_maintenance(cfg)
+    assert write.call_count == 3
+    write.assert_called_with('idle', 'ETH/USDT', 44, 0)
+
+
+def test_queue_drains_on_start_and_retains_mid_dispatch_signal(monkeypatch):
+    import pytest
+    from unittest.mock import Mock
+
+    events = []
+
+    class EndTest(Exception):
+        pass
+
+    def wait(seconds):
+        events.append(('wait', seconds))
+        raise EndTest
+
+    monkeypatch.delenv('SCHEDULER_QUEUE_POLL_SECONDS', raising=False)
+    monkeypatch.setattr(scheduler, '_queue_thread', None)
+    monkeypatch.setattr(
+        scheduler,
+        '_queue_wakeup',
+        SimpleNamespace(clear=lambda: events.append('clear'), wait=wait, set=lambda: events.append('wake')),
+    )
+    monkeypatch.setattr(scheduler, 'dispatch_agent_queue', lambda: scheduler._queue_wakeup.set())
+    thread = Mock(side_effect=lambda target, **kw: SimpleNamespace(start=target))
+    monkeypatch.setattr(scheduler, 'threading', SimpleNamespace(Thread=thread))
+    with pytest.raises(EndTest):
+        scheduler._start_agent_queue()
+    assert events == ['clear', 'wake', ('wait', 60)]
+
+
+def test_resource_sampling_defaults_and_override(tmp_path, monkeypatch):
+    from backend.utils.resource_diagnostics import ResourceCollector
+
+    monkeypatch.delenv('RESOURCE_SAMPLE_SECONDS', raising=False)
+    assert ResourceCollector(tmp_path).interval == 30
+    monkeypatch.setenv('RESOURCE_SAMPLE_SECONDS', '3')
+    assert ResourceCollector(tmp_path).interval == 3

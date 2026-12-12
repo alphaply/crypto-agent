@@ -33,7 +33,7 @@ description: 通过 Crypto Agent MCP 工具管理 QQBot Paper 交易：数字 QQ
   - 永续：`market_type="swap", side="LONG"|"SHORT"`，可选 `leverage`（上限内整数）。
   - `order_type="market"` 或 `"limit"`（限价必填 `price`）。
   - 数量三选一：`amount`（基础币数量）、`quote_amount`（USDT 名义金额，现货买入含手续费）、`margin_amount`（合约入场保证金，手续费另计）。不确定用户“买100”指哪一种时先问清。
-  - 注：**未破产账户只要可用现金足够，即使当前净资产 ≤ 0 也允许继续开新仓**。
+  - 先检查 allowed_actions 与可用现金，持仓浮亏本身不会禁止正常账户开仓。
 - **`close`（平仓 / 卖出）**：
   - 现货 `market_type="spot", side="LONG"`；永续 `side="LONG"|"SHORT"` 只减对应方向。
   - `amount` 或 `close_all=true` 二选一。支持 `market` / `limit` / 条件单。
@@ -49,7 +49,7 @@ description: 通过 Crypto Agent MCP 工具管理 QQBot Paper 交易：数字 QQ
 - 先调 `get_account_state(user_id=..., include=["positions"])`，原样复制目标仓位的 `positions.resource_id` 作为 `position_id`（不能传 `BTC/USDT:USDT` 等交易对名）。
 - `action="set_leverage"`：只传整数 `leverage`（不传 `amount`）。数量和开仓价不变，按新杠杆重算基础保证金多退少补，保留手动追加的保证金；若同方向存在不同杠杆的未成交入场挂单，会拒绝并返回冲突 `order_id`，需先按意图撤单或改单。
 - `action="add_margin"` / `"reduce_margin"`：只传正数 USDT `amount`（不传 `leverage`）。增额扣减可用现金，减额返还现金且不得低于基础保证金或立即触发爆仓。
-- 回报时说清杠杆、保证金和 `cash_change`（正为返还、负为补入），不要说成开平仓成交或盈亏；不能用于现货或破产账户。
+- 分清现金变动与交易盈亏。受限仅允许合规减保证金，破产禁止调仓。
 
 ### 3. 借款 / 还款与付息提醒
 调用：`paper_bank(user_id, operation_id, action="borrow"|"repay", amount)`（`amount` 为正数 USDT）
@@ -65,11 +65,11 @@ description: 通过 Crypto Agent MCP 工具管理 QQBot Paper 交易：数字 QQ
 
 - 在同一服务已开户账户间转正数 USDT，金额不得超过付款方 `available_cash`（挂单占用和仓位保证金不能转出）。
 - `recipient_user_id` 必须是可信的**纯数字 QQ 号**或 `bot_user_id`。
-- 借来的可用现金允许转出；破产账户**可以收款但不能转出**；旧周期（下海前）请求重试不得动用下海后新资金。
+- 仅正常账户可转出，旧周期重放不得动用下海后新资金。
 
-### 5. 破产冻结与“下海”重置
-- **破产判定**：空仓（无持仓且无现货）时净资产 ≤ 0，或北京时间 `00:00` 扣息时账本现金不足本次利息，账户进入 `account_status="bankrupt"`。仅因挂单占用导致可用余额不足，不会因扣息判破产；有持仓时净资产为负也不会自动破产。
-- **破产限制**：禁止开平仓、撤改单、设保护、调仓、借还款和转出，已有挂单不成交；**可以收款，但收款不会自动解除破产**。
+### 5. 账户状态与“下海”重置
+- 北京时间每日零点按未还本金分段计单利。扣息看实际现金，挂单占用只影响可用余额。欠息已计入负现金，不计复利。仍有持仓或现货时可平仓、卖币、撤单、设置退出保护、合规减保证金或收款补足。空仓且净资产不大于零时破产，可收款、撤单、按可用余额还款。收款补清欠息且净资产转正后自动恢复。仅破产用户本人可通过 QQBot/MCP 明确发起下海重置。
+- 以服务端 allowed_actions 为准。active 可正常交易。restricted 暂停入场挂单，禁止开仓、买入、增加保证金、调整已有仓位杠杆、新借款或转出，可退出、保护、撤单、合规减保证金、按可用现金还款和收款。bankrupt 仅可收款、撤单、按可用现金还款或在 can_reset=true 时由本人明确下海。
 - **“下海”重置**：
   - 只有**已破产的人类用户本人**在可信消息中主动说“下海”明确要求重置时，调用：
     `configure_paper_account(action="reset", user_id=<纯数字QQ号>, operation_id=<消息稳定ID>)`

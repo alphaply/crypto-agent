@@ -248,3 +248,7 @@ v3 使用原失败镜像 `8ba6e035`、实际 worker/PG 和假外部依赖，设�
 该轮已观测 Web/scheduler/PG cgroup 峰值为 365,625,344 / 379,375,616 / 109,056,000 字节，PG 连接峰值 6；最后有效资源限制符合声明，已观测 OOM 为 0，完整终点证据仍缺失。部分峰值不构成验收通过，原报告没有改写。逐项只读 inspect 确认 `crypto-capacity-20261015t084504z-fb5cc800` 前缀的 `-web`、`-scheduler`、`-db` 容器、`-pgdata` 卷和同名网络全部不存在。WSL core 目录仍仅有此前 09:31 的旧文件，本轮未生成新 core，C 盘剩余约 2.51 GB；禁 core 只保护了磁盘，未修复崩溃。原始报告、manifest、日志和 Docker 状态均在 `data/capacity-reports/20261015T084504Z-fb5cc800/`。
 
 3.12 仍是未通过的对照候选，生产默认不变，总体仍为 34/37 项完成。保留 3.11 故障镜像与 core，不运行新的压力或构建，短诊断和候选构建均不关闭剩余任务。
+
+## 0021–0023 升级说明
+
+0021 提供 paper_active_instruments、paper_account_work 与来源修订。0022 为内部和 MCP 回执按来源、到期时间与扫描号索引，并为模拟盘活动记录增加部分索引。0023 以配置和标的保存 dashboard_position_observations。账户 payload 的 lifecycle_version=2，欠息已扣入现金，动作权限实时派生。

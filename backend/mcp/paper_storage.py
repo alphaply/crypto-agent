@@ -213,7 +213,7 @@ def observe_receipt(conn, namespace, user_id, operation_id, original):
                         (namespace, user_id, operation_id)).fetchone():
         receipt_revision(conn, namespace, user_id, operation_id, original)
     receipt_revision(conn, namespace, user_id, operation_id, latest)
-    conn.execute('INSERT INTO paper_receipt_watch(namespace,user_id,operation_id,active) VALUES(%s,%s,%s,%s) ON CONFLICT(namespace,user_id,operation_id) DO UPDATE SET active=excluded.active',
+    conn.execute('INSERT INTO paper_receipt_watch(namespace,user_id,operation_id,active) VALUES(%s,%s,%s,%s) ON CONFLICT(namespace,user_id,operation_id) DO UPDATE SET active=excluded.active WHERE paper_receipt_watch.active IS DISTINCT FROM excluded.active',
                  (namespace, user_id, operation_id, int(active)))
     return latest
 
@@ -233,8 +233,9 @@ def recover_receipts():
             if any(result.get(name) for name in ('order', 'orders', 'protection_orders')):
                 conn.execute('INSERT INTO paper_receipt_watch(namespace,user_id,operation_id,active) VALUES(%s,%s,%s,1) ON CONFLICT(namespace,user_id,operation_id) DO NOTHING',
                              (row['namespace'], row['user_id'], row['operation_id']))
-        conn.execute('INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES(%s,%s,%s) ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor',
-                     ('receipt-index', progress['next_cursor'] if progress['has_more'] else 0, '{}'))
+        if progress['next_cursor'] > cursor:
+            conn.execute('INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES(%s,%s,%s) ON CONFLICT(worker) DO UPDATE SET cursor=greatest(paper_scan_progress.cursor,excluded.cursor)',
+                         ('receipt-index', progress['next_cursor'], '{}'))
         saved = conn.execute("SELECT cursor FROM paper_scan_progress WHERE worker='receipt-watch'").fetchone()
         cursor = saved[0] if saved else 0
         refs = conn.execute('SELECT storage_id AS rowid,namespace,user_id,operation_id FROM paper_receipt_watch WHERE active=1 AND storage_id>%s ORDER BY storage_id LIMIT %s',
@@ -254,8 +255,9 @@ def recover_receipts():
             except CapacityBusy:
                 break
         more = len(refs) > count or last != (refs[-1]['rowid'] if refs else cursor)
-        conn.execute('INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES(%s,%s,%s) ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor',
-                     ('receipt-watch', last if more else 0, '{}'))
+        if (last if more else 0) != cursor:
+            conn.execute('INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES(%s,%s,%s) ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor',
+                         ('receipt-watch', last if more else 0, '{}'))
         conn.commit()
     return {'refreshed': refreshed, 'skipped_records': skipped, 'scan_complete': not more and not progress['has_more']}
 

@@ -47,7 +47,9 @@ def ensure_bot_namespace(namespace):
                        'spot': {}, 'positions': {}, 'realized_pnl': 0, 'fees': 0, 'created_at': time.time(),
                        'initial_capital': paper.money(cfg['initial_balance']), 'competition_capital': paper.money(cfg['initial_balance']),
                        'leaderboard_visible': True, 'notifications_enabled': True, 'reserved_cash': 0}
+            from .paper_lifecycle import refresh_status
             paper.upgrade_account(conn, account)
+            refresh_status(conn, account)
             paper._save(conn, account)
             paper._event(conn, account, 'bot_created', {'account_type': 'bot'})
         conn.commit()
@@ -87,7 +89,7 @@ def leaderboard(caller, limit=20, metric='return_pct', user_id=None, *, administ
     ttl = _leaderboard_cache_ttl() if not administrator else 0.0
     cache_key = None
     if ttl > 0:
-        cache_key = (os.environ.get('DATABASE_URL', ''), namespace, limit, metric, user_id)
+        cache_key = (os.environ.get('DATABASE_URL', ''), namespace, limit, metric, user_id, 'trade' in caller.get('scopes',()))
         now = time.monotonic()
         with _LEADERBOARD_LOCK:
             entry = _LEADERBOARD_CACHE.get(cache_key)
@@ -147,6 +149,9 @@ def leaderboard(caller, limit=20, metric='return_pct', user_id=None, *, administ
         personal = conn.execute(ranked + ' AND user_id=%s', (namespace, generation, user_id)).fetchone() if user_id and not state['skipped'] else None
         bot = conn.execute(ranked + " AND (payload::jsonb->>'account_type')='bot'" + ordering + ' LIMIT 1', (namespace, generation)).fetchone() if not state['skipped'] else None
         personal = render(personal) if personal else None
+        if personal and not administrator:
+            from .paper_invocation import scoped
+            personal.update(scoped(paper.snapshot(paper._get(conn,namespace,user_id),conn=conn),caller))
         bot = render(bot) if bot else None
         incomplete = conn.execute('SELECT COUNT(*) FROM paper_ranking_projection WHERE namespace=%s AND generation=%s AND eligible=0', (namespace, generation)).fetchone()[0]
         conn.execute('DELETE FROM paper_scan_progress WHERE worker=%s', (worker,))

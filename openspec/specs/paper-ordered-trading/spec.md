@@ -221,14 +221,14 @@ Paper 默认结果 SHALL 返回原父子身份、索引、真实操作/订单状
 - **THEN** 使用原父子 ID、索引和指纹返回持久证据及未解决原因，不到旧场所取价、不重下单，不把 unknown 改成取消或把尾项变成新执行
 
 ### Requirement: Bankruptcy admission is checked at financial commit
-Paper 交易入口、兼容入口和后台订单成交 SHALL 在提交金融变化时检查账户破产状态。破产后 SHALL 拒绝新的用户金融操作，并停止已有订单成交；读取及原事实核验 SHALL 不被误当作新交易。并发破产状态更新 SHALL 不被较早的准入结果覆盖。持有有效持仓但净资产小于等于零的未破产账户，准入检查 SHALL 允许平仓与退出订单撮合，仅拒绝新增开仓。
+Paper 交易、兼容入口及后台撮合 SHALL 在提交时锁内重验账户周期、资产、资金和动作权限。以服务端 allowed_actions 为准。active 可正常交易。restricted 暂停入场挂单，禁止开仓、买入、增加保证金、调整已有仓位杠杆、新借款或转出，可退出、保护、撤单、合规减保证金、按可用现金还款和收款。bankrupt 仅可收款、撤单、按可用现金还款或在 can_reset=true 时由本人明确下海。
 
 #### Scenario: Bankruptcy races with an order fill
 - **WHEN** 报价已读取，订单成交提交前账户已进入破产状态
 - **THEN** 提交前重新核验状态，不产生成交或覆盖破产状态，旧订单保持未成交事实
 
 #### Scenario: Legacy endpoint tries to bypass the freeze
-- **WHEN** 破产账户通过隐藏旧交易入口请求开平仓、撤改单或保护操作
+- **WHEN** 破产账户通过隐藏旧交易入口请求开仓、改入场单或设置保护
 - **THEN** 与新入口一样拒绝，不因 schema、旧工具名或管理员停用字段不同而绕过破产限制
 
 #### Scenario: Negative net equity account executes exit operations
@@ -248,7 +248,7 @@ Paper 交易入口、兼容入口和后台订单成交 SHALL 在提交金融变�
 
 
 ### Requirement: Existing isolated positions support leverage and margin adjustment
-系统 SHALL 允许通过 Paper 专用 MCP 工具及管理员后台调整已有可信 Binance 永续逐仓仓位。仓位 SHALL 使用当前 resource_id 定位，并在提交时重验账户周期、来源、持仓和资金；不能用旧资源身份修改同标的新开仓。操作 SHALL 原子记录账户、保证金、事件和幂等回执，要求 read 与 trade 权限并遵守破产冻结、停用及部署暂停限制；现货及 live 模式不开放此能力。
+系统 SHALL 允许通过 Paper 专用 MCP 工具及管理员后台调整已有可信 Binance 永续逐仓仓位。仓位 SHALL 使用当前 resource_id 定位，并在提交时重验账户周期、来源、持仓和资金；不能用旧资源身份修改同标的新开仓。操作 SHALL 原子记录账户、保证金、事件和幂等回执，要求 read 与 trade 权限并遵守三态准入、停用及部署暂停限制；现货及 live 模式不开放此能力。
 
 #### Scenario: Leverage changes without trading the position
 - **WHEN** 用户为已有仓位提交有效新杠杆

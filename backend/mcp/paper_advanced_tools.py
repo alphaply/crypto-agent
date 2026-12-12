@@ -1,13 +1,10 @@
 """Paper-friendly position, order, competition and notification adapters."""
-from functools import partial
-import time
 from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StrictInt
 
-from . import paper, paper_competition, paper_market, paper_orders, service
+from . import paper, paper_competition, paper_market, paper_orders
 from .paper_tools import Leverage, MarketType, UserId
-from .resilience import run
 from .tools import Amount, OperationId, Price, _register
 
 PAPER_ADVANCED_CATALOG = [
@@ -32,31 +29,12 @@ PAPER_ADVANCED_CATALOG = [
 
 
 def register(server):
-    async def invoke(function, *args, write=False, tool_name=None, user_id=None, **kwargs):
-        caller = service.principal()
-        started = time.monotonic()
-        ns = caller.get('paper_namespace') if caller.get('key_type') == 'paper' else None
-        uid = user_id if user_id is not None else (args[0] if args and isinstance(args[0], str) and function.__name__ not in {'search', 'positions', 'leaderboard'} else None)
-        try:
-            result = await run('execute' if write else 'read', partial(function, caller, *args, **kwargs), label=function.__name__)
-        except Exception as exc:
-            if ns:
-                from .paper_analytics import record_call
-                record_call(ns, caller.get('id'), tool_name or function.__name__, 'error',
-                            user_id=uid, duration_ms=(time.monotonic() - started) * 1000, error=str(exc))
-            raise
-        if ns:
-            from .paper_analytics import record_call
-            status_val = 'error' if isinstance(result, dict) and result.get('status') in {'failed', 'rejected'} else 'ok'
-            record_call(ns, caller.get('id'), tool_name or function.__name__, status_val,
-                        user_id=uid, duration_ms=(time.monotonic() - started) * 1000,
-                        error=result.get('error') if isinstance(result, dict) and status_val == 'error' else None)
-        return result
+    from .paper_invocation import invoke
 
     async def search_paper_symbols(keyword: str = '', market_type: MarketType | None = None,
                                    exchange: Literal['binance', 'okx', 'bitget', 'bybit'] | None = None,
                                    limit: Annotated[StrictInt, Field(ge=1, le=200)] = 50, offset: Annotated[StrictInt, Field(ge=0)] = 0) -> dict:
-        """Query REAL public exchange catalogues. With exchange omitted, searches Binance, OKX, Bitget and Bybit; with market_type omitted, searches spot and swap. Always search unfamiliar names, MUB/MU/美光 and 腾讯/TENCENT. TENCENT/USDT:USDT can be listed on Bitget even when the default Binance venue is unavailable. Preserve the returned exchange in subsequent quote and trade calls. Static stock mappings are discovery hints, not tradability proof; only catalogue_verified listings are usable. A failed source or partial result cannot prove nonexistence. A token/perpetual quote is not an underlying stock exchange spot quote."""
+        """Search verified Binance spot and swap markets only."""
         def search(caller):
             paper.require(caller)
             return paper_market.search(keyword, market_type, exchange, limit, offset)
@@ -66,7 +44,8 @@ def register(server):
         """Read owned positions/spot holdings with base quantity, side, entry/mark price, leverage, margin and exchange. Marks are last observed real public prices, not synthetic quotes. Use exchange and symbol from this result for close/protection; do not confuse contracts with base quantity."""
         def positions(caller):
             account = paper.get_account(caller, user_id)
-            return {'user_id': user_id, 'positions': account['positions'] if market_type != 'spot' else [],
+            from .paper_lifecycle import fields
+            return {**fields(account), 'user_id': user_id, 'positions': account['positions'] if market_type != 'spot' else [],
                     'spot': account['spot'] if market_type != 'swap' else [], 'available_cash': account['available_cash'],
                     'oldest_mark_at': account['oldest_mark_at'], 'execution_mode': 'paper', 'market_data_mode': 'live_public'}
         return await invoke(positions, tool_name='get_paper_positions', user_id=user_id)

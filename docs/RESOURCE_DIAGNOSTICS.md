@@ -4,7 +4,7 @@ Web 和 scheduler 各自采集进程 RSS、可见 cgroup 的内存当前/峰值/
 
 每次启动使用新的 startup ID；记录容器 hostname/ID、镜像 `IMAGE_REVISION`、固定资源配置指纹、UTC 观察时间和固定阶段。Docker 构建须传 `--build-arg IMAGE_REVISION=<commit>`。操作 ID 只用于有限阶段关联，不作为累计指标标签。这里的 bytes 是保守对象/解析承诺，RSS 和 cgroup bytes 是实际观测，二者不相加冒充物理内存。
 
-默认每 3 秒落盘至 `DATA_DIR/resource_evidence/<role>.jsonl`，每文件最多 1 MiB，保留 4 个备份加当前文件；Web/scheduler 分别最多 5 MiB。阶段环形缓冲最多 64 项，溢出以 `stage_records_dropped` 记录；单条完整 JSON 也受文件上限约束，省略阶段增加计数，不截断 JSON。采样在独立 daemon 中，金融 worker 仅向内存缓冲追加固定阶段。采集写入失败标为 unavailable，累计 `persistence_failures`，下一周期重试；不把异常正文或凭据写入证据。进程被强杀时最后一小段缓冲可能丢失，不能据日志缺口断言零占用。
+默认每 30 秒落盘至 `DATA_DIR/resource_evidence/<role>.jsonl`，每文件最多 1 MiB，保留 4 个备份加当前文件；Web/scheduler 分别最多 5 MiB。阶段环形缓冲最多 64 项，溢出以 `stage_records_dropped` 记录；单条完整 JSON 也受文件上限约束，省略阶段增加计数，不截断 JSON。采样在独立 daemon 中，金融 worker 仅向内存缓冲追加固定阶段。采集写入失败标为 unavailable，累计 `persistence_failures`，下一周期重试；不把异常正文或凭据写入证据。进程被强杀时最后一小段缓冲可能丢失，不能据日志缺口断言零占用。
 
 容器内采集器不能在容器死亡后继续工作。因此部署持续证据时还需要独立宿主采集器，读取此前容器身份、镜像、状态和内核日志尾部。它不输出 Docker `Config.Env`，不修改容器、不重启服务、不调用交易接口：
 

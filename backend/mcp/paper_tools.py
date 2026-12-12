@@ -1,14 +1,11 @@
 """Flat QQBot paper MCP contracts, isolated from the live trade dispatcher."""
 from __future__ import annotations
 
-from functools import partial
-import time
 from typing import Annotated, Literal
 
 from pydantic import Field, StrictInt
 
-from . import paper, service
-from .resilience import run
+from . import paper
 from .tools import Amount, OperationId, Price, _register
 
 UserId = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_.:@-]{1,100}$', description='Stable external user ID as a STRING, e.g. the authenticated QQ sender ID. Always use the sender ID supplied by the trusted bot, never an ID invented by the model.')]
@@ -31,26 +28,7 @@ PAPER_TOOL_CATALOG = [
 
 
 def register_paper_tools(server):
-    async def invoke(function, *args, write=False, tool_name=None, user_id=None, **kwargs):
-        caller = service.principal()
-        started = time.monotonic()
-        ns = caller.get('paper_namespace') if caller.get('key_type') == 'paper' else None
-        uid = user_id if user_id is not None else (args[0] if args and isinstance(args[0], str) and function.__name__ not in {'read', 'config'} else None)
-        try:
-            result = await run('execute' if write else 'read', partial(function, caller, *args, **kwargs), label=function.__name__)
-        except Exception as exc:
-            if ns:
-                from .paper_analytics import record_call
-                record_call(ns, caller.get('id'), tool_name or function.__name__, 'error',
-                            user_id=uid, duration_ms=(time.monotonic() - started) * 1000, error=str(exc))
-            raise
-        if ns:
-            from .paper_analytics import record_call
-            status_val = 'error' if isinstance(result, dict) and result.get('status') in {'failed', 'rejected'} else 'ok'
-            record_call(ns, caller.get('id'), tool_name or function.__name__, status_val,
-                        user_id=uid, duration_ms=(time.monotonic() - started) * 1000,
-                        error=result.get('error') if isinstance(result, dict) and status_val == 'error' else None)
-        return result
+    from .paper_invocation import invoke
 
     async def get_paper_config() -> dict:
         """Start here with a paper key. USDT-only spot and linear perpetual paper trading. User IDs are strings scoped by the key's namespace. Shared intelligence is available through get_news. The key cannot access live profiles. Bank loans use the configured daily simple interest rate; debt remains after liquidation."""
@@ -102,7 +80,7 @@ def register_paper_tools(server):
         """Borrow USDT or repay debt. Borrow adds equal cash and debt; it does not increase net equity. Daily simple interest follows the central bank settings; debt remains after liquidation. Repayment needs enough free cash and cannot exceed debt. Bank limits are configured centrally."""
         return await invoke(paper.bank, user_id, action, amount, operation_id, write=True, tool_name='paper_bank', user_id=user_id)
 
-    async def get_paper_history(user_id: UserId, limit: Annotated[StrictInt, Field(ge=1, le=200)] = 50) -> list[dict]:
+    async def get_paper_history(user_id: UserId, limit: Annotated[StrictInt, Field(ge=1, le=200)] = 50) -> dict:
         """Read the user's latest paper events, including fills, loans, liquidation and admin adjustments."""
         return await invoke(paper.history, user_id, limit, tool_name='get_paper_history', user_id=user_id)
 

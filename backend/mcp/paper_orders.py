@@ -1,6 +1,7 @@
 """Atomic simulated market/limit/conditional execution, reservations and OCO exits."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import time
 import uuid
@@ -225,11 +226,14 @@ def execute_market(caller, user_id, kind, symbol, action, operation_id, *, amoun
     if previous is not None:
         return previous
     validate(kind, action, amount, quote_amount, margin_amount, close_all, leverage)
+    expected = None
     if action in {'sell', 'close_long', 'close_short'}:
-        _require_exposure(caller, user_id, kind, wanted, 'LONG' if action == 'close_long' else 'SHORT' if action == 'close_short' else None)
+        expected = _require_exposure(caller, user_id, kind, wanted, 'LONG' if action == 'close_long' else 'SHORT' if action == 'close_short' else None)
     quote = get_quote(wanted, kind, exchange_name)
     cfg = paper.settings()
     def change(account, conn):
+        if expected:
+            _check_exposure(account, kind, wanted, expected)
         if close_all:
             side = 'LONG' if action == 'close_long' else 'SHORT' if action == 'close_short' else None
             cancel_exits(conn, account, kind, wanted, quote['exchange'], side)
@@ -246,6 +250,11 @@ def execute_market(caller, user_id, kind, symbol, action, operation_id, *, amoun
 
 def prepare_order(conn, account, kind, symbol, action, order_type, quote, *, amount=None, quote_amount=None, margin_amount=None, close_all=False, leverage=None, price=None, trigger_price=None, stop_loss=None, take_profit=None, order_id=None):
     from .paper_policy import stamp
+    from .paper_lifecycle import authorize_action
+    prefix = 'edit_' if order_id else 'place_'
+    authorize_action(account, prefix + ('entry' if action in {'buy','open_long','open_short'} else 'exit'), conn)
+    if time.time() - quote['observed_at'] > 15:
+        raise PaperQuoteExpired('Paper execution quote expired')
     validate(kind, action, amount, quote_amount, margin_amount, close_all, leverage)
     if not account['enabled'] or kind not in account['markets']:
         raise ValueError('Paper account or requested market is disabled')
@@ -311,10 +320,13 @@ def place(caller, user_id, kind, symbol, action, order_type, operation_id, **kwa
     previous = existing_receipt(caller, user_id, operation_id, request)
     if previous is not None:
         return previous
+    expected = None
     if action in {'sell', 'close_long', 'close_short'}:
-        _require_exposure(caller, user_id, kind, wanted, 'LONG' if action == 'close_long' else 'SHORT' if action == 'close_short' else None)
+        expected = _require_exposure(caller, user_id, kind, wanted, 'LONG' if action == 'close_long' else 'SHORT' if action == 'close_short' else None)
     quote = get_quote(wanted, kind, exchange_name)
     def change(account, conn):
+        if expected:
+            _check_exposure(account, kind, wanted, expected)
         order = prepare_order(conn, account, kind, wanted, action, order_type, quote, **kwargs)
         save(conn, order)
         return {'order': order, 'note': 'Accepted for simulated matching; acceptance is not a fill.'}
@@ -367,7 +379,10 @@ def _require_order_origin(namespace, user_id, order):
         return require_target(order)
     with store.connection() as conn:
         account = paper._get(conn, namespace, user_id)
-        account['_venue_origins']['orders:' + order['order_id']] = classify(order, account=account, conn=conn)
+        from .paper_work import origins
+        from backend.storage import lock_scope
+        lock_scope(conn,'paper-account',namespace,user_id)
+        origins(conn,account)
         conn.commit()
     require_target(order, account=account)
 
@@ -420,6 +435,11 @@ def edit(caller, user_id, order_id, operation_id, price=None, trigger_price=None
         current = one(conn, 'paper_orders', 'payload', 'namespace=%s AND user_id=%s AND order_id=%s', (namespace, user_id, order_id))
         if not current or current['state'] != 'open' or current.get('updated_at') != order.get('updated_at'):
             raise ValueError('Order changed during edit; inspect its current state')
+        if current.get('cycle_id'):
+            _, target = exposure(account, current['market_type'], current['symbol'],
+                                 current['position_side'] if current['market_type'] == 'swap' else None)
+            if not target or target.get('cycle_id') != current['cycle_id']:
+                raise ValueError('Order exposure cycle changed')
         current['state'] = 'editing'
         save(conn, current)
         refresh_reservations(conn, account)
@@ -448,9 +468,11 @@ def protection(caller, user_id, kind, symbol, side, operation_id, stop_loss=None
     previous = existing_receipt(caller, user_id, operation_id, request)
     if previous is not None:
         return previous
-    _require_exposure(caller, user_id, kind, wanted, side if kind == 'swap' else None)
+    expected = _require_exposure(caller, user_id, kind, wanted, side if kind == 'swap' else None)
     quote = get_quote(wanted, kind, exchange_name)
     def change(account, conn):
+        if expected:
+            _check_exposure(account, kind, wanted, expected)
         result = add_protection(conn, account, kind, wanted, quote['exchange'], side, stop_loss, take_profit, amount, close_all, reference=quote['price'])
         return {'orders': result, 'oco': True}
     return paper._write(caller, user_id, operation_id, request, change)
@@ -492,10 +514,13 @@ def match(conn, account, kind, symbol, quote, cfg):
             continue
         if not account['enabled'] and order['action'] in {'buy', 'open_long', 'open_short'}:
             continue
+        from .paper_lifecycle import ACTIONS, refresh_status
+        if order['action'] not in ACTIONS[account['account_status']]:
+            continue
         if not triggered(order, quote):
             continue
         conn.execute('SAVEPOINT paper_match')
-        original = json.loads(json.dumps(account))
+        original = deepcopy(account)
         try:
             order.update(state='matching', reserved_cash=0, reserved_spot=0)
             save(conn, order)
@@ -515,6 +540,10 @@ def match(conn, account, kind, symbol, quote, cfg):
                         finish(conn, account, sibling, 'cancelled', 'OCO sibling filled')
             paper._event(conn, account, 'order_filled', {'order_id': order['order_id'], 'order_type': order['order_type'],
                                                        'automatic': True, **details}, order.get('operation_id'))
+            if account.pop('_close_quote', None):
+                paper._mark(account, {(kind, symbol): quote}, conn, cfg)
+                cleanup_orders(conn, account)
+            refresh_status(conn, account, order.get('operation_id'))
             conn.execute('RELEASE paper_match')
         except PaperQuoteExpired:
             conn.execute('ROLLBACK TO paper_match')
@@ -538,11 +567,27 @@ def _require_exposure(caller, user_id, kind, symbol, side):
     with store.connection() as conn:
         account = paper._get(conn, namespace, user_id)
         _, target = exposure(account, kind, symbol, side)
-        # A rejected preflight must still retain its bounded source-proof page;
-        # otherwise every retry of a legacy holding starts from the first page.
-        conn.commit()
+        if target is None:
+            from .paper_work import origins
+            from backend.storage import lock_scope
+            lock_scope(conn,'paper-account',namespace,user_id)
+            account = paper._get(conn,namespace,user_id)
+            origins(conn,account)
+            _,target = exposure(account,kind,symbol,side)
+            conn.commit()
+
     if target is None:
         raise ValueError('paper_origin_unverified: no eligible Binance exposure; raw commitments retained')
+
+
+    return side, target.get('resource_id'), target.get('cycle_id')
+
+
+def _check_exposure(account, kind, symbol, expected):
+    side, resource, cycle = expected
+    _, target = exposure(account, kind, symbol, side)
+    if not target or (target.get('resource_id'), target.get('cycle_id')) != (resource, cycle):
+        raise ValueError('Paper position cycle changed during quote')
 
 
 def admin_orders(namespace=None, user_id=None, state='open', limit=100, *, cursor=0):

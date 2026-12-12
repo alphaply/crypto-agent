@@ -1,14 +1,12 @@
 import concurrent.futures
 import hashlib
 import json
-import os
 from backend import storage
 import time
 import threading
-import math
 import uuid
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytz
 from dotenv import load_dotenv
@@ -19,9 +17,9 @@ from backend.database import init_db
 from backend.utils.logger import setup_logger
 from backend.utils.llm_utils import sync_langsmith_environment
 from backend.utils.market_data import MarketTool
-from backend.utils.run_schedule import normalize_dca_freq, parse_dca_time, latest_dca_slot, dca_cycle_id
+from backend.utils.run_schedule import latest_dca_slot, dca_cycle_id
 from backend.utils.runtime_capacity import (CapacityBusy, get_capacity_manager,
-                                           positive_setting, submit_capacity, reserve_bytes, current_capacity)
+                                           positive_setting, submit_capacity, current_capacity)
 from backend.storage import agent_queue
 
 
@@ -204,36 +202,6 @@ def _mark_scheduler_progress(config_id: str, scheduled_at: str, event: dict, *, 
         conn.commit()
 
 
-def check_dca_executed(config_id, now, freq="1d"):
-    from backend.database import get_db_conn
-
-    try:
-        normalized_freq = normalize_dca_freq(freq)
-        if normalized_freq == "1w":
-            start_of_week = (now - timedelta(days=now.weekday())).strftime("%Y-%m-%d")
-            query_time = f"{start_of_week} 00:00:00"
-        else:
-            query_time = f"{now.strftime('%Y-%m-%d')} 00:00:00"
-
-        with get_db_conn() as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                SELECT count(*) as cnt
-                FROM orders
-                WHERE config_id = %s
-                  AND trade_mode = 'SPOT_DCA'
-                  AND timestamp >= %s
-                """,
-                (config_id, query_time),
-            )
-            row = c.fetchone()
-            return row[0] > 0
-    except Exception as e:
-        logger.error(f"Failed to check DCA execution state: {e}")
-        return False
-
-
 def dca_was_dispatched(config_id, now, freq=None, config=None, *, connection=None):
     cfg = config or global_config.get_config_by_id(config_id) or {'dca_freq': freq or '1d'}
     slot = latest_dca_slot(cfg, now)
@@ -271,76 +239,65 @@ def _get_current_price(mt, symbol: str) -> float:
         return 0.0
 
 
-def _snapshot_strategy_equity(config, mt):
-    """给 STRATEGY 模式配置写一条权益快照。
+_strategy_snapshots = {}
+_slow_due = 0
+_external_configs = []
 
-    - 钱包余额来自 mock_accounts
-    - 未实现盈亏 = sum((current_price - entry) * amount * dir) 针对已入场仓位
-    - total_equity = balance + unrealized_pnl
-    未成交挂单不计未实现盈亏。
-    """
-    from backend.database import (
-        get_filled_mock_positions,
-        get_mock_account,
-        save_mock_equity_snapshot,
+
+def _mock_active(conn, ids):
+    return (
+        {
+            row[0]
+            for row in conn.execute(
+                """SELECT cid FROM unnest(%s::text[]) AS target(cid)
+            WHERE EXISTS (SELECT 1 FROM mock_orders WHERE config_id=cid AND status='OPEN')
+            OR EXISTS (SELECT 1 FROM mock_positions WHERE config_id=cid AND quantity>0)
+            OR EXISTS (SELECT 1 FROM mock_exit_orders WHERE config_id=cid
+                 AND status IN ('OPEN','WAITING_TRIGGER','PENDING','UNKNOWN'))""",
+                (ids,),
+            )
+        }
+        if ids
+        else set()
     )
 
-    config_id = config.get("config_id")
-    symbol = config.get("symbol")
-    if not config_id or not symbol:
-        return
 
-    try:
-        acc = get_mock_account(config_id, symbol)
-        balance = float(acc.get("balance") or 0)
+def _snapshot_strategy_equity(config, mt, detection=None):
+    from backend.database import get_filled_mock_positions, get_mock_account, save_mock_equity_snapshot
+    from backend.app.services.dashboard_observations import observe, revision
 
-        filled = get_filled_mock_positions(config_id, symbol)
-        unrealized = 0.0
-        current_price = 0.0
-        if filled:
-            current_price = _get_current_price(mt, symbol)
-            if current_price > 0:
-                for pos in filled:
-                    side = str(pos.get("side") or "").upper()
-                    entry = float(pos.get("price") or 0)
-                    amount = float(pos.get("amount") or 0)
-                    direction = 1 if "BUY" in side else -1
-                    unrealized += (current_price - entry) * amount * direction
-
-        save_mock_equity_snapshot(config_id, symbol, balance, unrealized)
-        logger.debug(
-            f"[EquitySnapshot] STRATEGY {config_id} {symbol}: "
-            f"balance={balance:.4f} unrealized={unrealized:.4f} "
-            f"positions={len(filled)}"
-        )
-    except Exception as exc:
-        logger.warning(f"[EquitySnapshot] STRATEGY snapshot failed {config_id}: {exc}")
-
-
-def _snapshot_real_equity(config, mt):
-    """给 REAL 模式配置写一条实盘权益快照（带 config_id）。"""
-    from backend.database import save_balance_snapshot
-
-    config_id = config.get("config_id")
-    symbol = config.get("symbol")
-    if not config_id or not symbol:
-        return
-
-    try:
-        status = mt.get_account_status(symbol, is_real=True, config_id=config_id)
-        if status.get('error') or status.get('balance') is None:
-            return
-        balance = float(status['balance'])
-        positions = status.get("real_positions") or []
-        unrealized = sum(float(p.get("unrealized_pnl") or 0) for p in positions)
-        if math.isfinite(balance) and math.isfinite(unrealized):
-            save_balance_snapshot(symbol, balance, unrealized, config_id=config_id)
-            logger.debug(
-                f"[EquitySnapshot] REAL {config_id} {symbol}: "
-                f"balance={balance:.4f} unrealized={unrealized:.4f}"
+    cid, symbol = config['config_id'], config['symbol']
+    balance = float(get_mock_account(cid, symbol).get('balance') or 0)
+    filled = get_filled_mock_positions(cid, symbol)
+    detection = detection or {}
+    signature = (revision(config), balance, sorted((p['order_id'], p['amount'], p['price']) for p in filled))
+    prior, last = _strategy_snapshots.get(cid, (None, 0))
+    due = prior != signature or time.monotonic() - last >= 300 or detection.get('filled')
+    stamp = detection.get('observed_at') or time.time()
+    price = detection.get('mark_price') or (_get_current_price(mt, symbol) if due and filled and mt else 0)
+    positions = []
+    for p in filled:
+        qty, entry = float(p['amount']), float(p['price'])
+        long = 'BUY' in p['side'].upper()
+        pnl = (price - entry) * qty * (1 if long else -1) if price > 0 else None
+        positions.append(
+            dict(
+                side='LONG' if long else 'SHORT',
+                amount=qty,
+                entry_price=entry,
+                mark_price=price or None,
+                unrealized_pnl=pnl,
             )
-    except Exception as exc:
-        logger.warning(f"[EquitySnapshot] REAL snapshot failed {config_id}: {exc}")
+        )
+    if filled and not price:
+        if prior != signature:
+            observe(config, symbol, positions, stamp)
+        return
+    if due or filled:
+        observe(config, symbol, positions, stamp)
+    if due:
+        save_mock_equity_snapshot(cid, symbol, balance, sum(p['unrealized_pnl'] for p in positions))
+        _strategy_snapshots[cid] = signature, time.monotonic()
 
 
 def _run_exclusive_maintenance(manager, config):
@@ -400,7 +357,13 @@ def _run_config_maintenance(config):
         return
 
     if mode == "STRATEGY":
-        mt = None
+        from backend.database import get_db_conn
+        with get_db_conn() as conn:
+            active = _mock_active(conn,[config_id])
+        if not active:
+            _snapshot_strategy_equity(config,None)
+            return
+        mt, detect = None, {}
         try:
             mt = MarketTool(config_id=config_id)
             detect = mt.run_silent_sl_tp() or {}
@@ -415,9 +378,11 @@ def _run_config_maintenance(config):
         except Exception as exc:
             logger.warning(f"[SilentMonitor] {config_id} 初始化/检测失败: {exc}")
 
-        # 每分钟记录一条策略权益快照
         if mt is not None:
-            _snapshot_strategy_equity(config, mt)
+            try:
+                _snapshot_strategy_equity(config, mt, detect)
+            finally:
+                _close_market_tool(mt)
 
     elif mode == "REAL":
         from backend.utils.position_protection import PositionProtection
@@ -699,8 +664,11 @@ def dispatch_agent_queue() -> int:
             if sum(not f.done() for f in _running_agent_futures.values()) >= _scheduler_max_workers():
                 break
         try:
-            lease = get_capacity_manager().acquire('agent', timeout=0)
+            manager = get_capacity_manager()
+            lease = manager.acquire('agent', timeout=0)
         except CapacityBusy:
+            if hasattr(manager,'wake_agent_on_release'):
+                manager.wake_agent_on_release(_queue_wakeup)
             break
         try:
             item = agent_queue.claim_next(_queue_owner)
@@ -737,12 +705,12 @@ def _start_agent_queue():
         return
     def drain():
         while True:
-            _queue_wakeup.wait(positive_setting('SCHEDULER_QUEUE_POLL_SECONDS', 5))
             _queue_wakeup.clear()
             try:
                 dispatch_agent_queue()
             except Exception as exc:
                 logger.error('Agent queue dispatch unavailable: %s', type(exc).__name__)
+            _queue_wakeup.wait(positive_setting('SCHEDULER_QUEUE_POLL_SECONDS', 60))
     _queue_thread = threading.Thread(target=drain, name='agent-queue', daemon=True)
     _queue_thread.start()
 
@@ -802,8 +770,10 @@ def job(now: datetime | None = None):
 
     try:
         from backend.app.services.news_triggers import dispatch_news
-        agent_queued += dispatch_news(active_configs, now=now)
-        _queue_wakeup.set()
+        news_count = dispatch_news(active_configs, now=now)
+        agent_queued += news_count
+        if news_count and not _queue_wakeup.is_set():
+            _queue_wakeup.set()
     except Exception as exc:
         logger.warning('News dispatch unavailable: %s', type(exc).__name__)
 
@@ -898,7 +868,11 @@ def scheduler_should_run() -> bool:
 
 def protection_tick():
     """Only persisted live plans need exchange polling; disabled agents still get protection."""
-    global _protection_executor, _plan_scan_cursor, _recent_plan_scan_cursor
+    global _protection_executor, _plan_scan_cursor, _recent_plan_scan_cursor, _slow_due, _external_configs
+    now = time.monotonic()
+    slow = now >= _slow_due
+    local = global_config.get_all_symbol_configs()
+    was_paging = bool(_plan_scan_cursor)
     from backend.database import get_db_conn
     with get_db_conn() as conn:
         page_size = positive_setting('RUNTIME_SCAN_BATCH_SIZE', 32)
@@ -907,24 +881,22 @@ def protection_tick():
         conn.commit()
         _plan_scan_cursor = references[-1]['rowid'] if len(references) == page_size else 0
         rows = references
-        completed = recent_completed_page(conn, since=time.time() - 86400,
-                                          after_cursor=_recent_plan_scan_cursor, limit=page_size)
-        _recent_plan_scan_cursor = (completed[-1]['updated_at'], completed[-1]['plan_rowid']) if len(completed) == page_size else (0, 0)
-        mock_ids = {r[0] for r in conn.execute("SELECT DISTINCT config_id FROM mock_orders WHERE status='OPEN'")}
-        tables = storage.table_names(conn)
-        if 'mock_positions' in tables:
-            mock_ids.update(r[0] for r in conn.execute('SELECT DISTINCT config_id FROM mock_positions WHERE quantity>0'))
-        if 'mock_exit_orders' in tables:
-            mock_ids.update(r[0] for r in conn.execute(
-                "SELECT DISTINCT config_id FROM mock_exit_orders "
-                "WHERE status IN ('OPEN','WAITING_TRIGGER','PENDING','UNKNOWN')"))
+        completed = []
+        if slow or _recent_plan_scan_cursor != (0,0):
+            completed = recent_completed_page(conn, since=time.time() - 86400,
+                                              after_cursor=_recent_plan_scan_cursor, limit=page_size)
+            _recent_plan_scan_cursor = (completed[-1]['updated_at'], completed[-1]['plan_rowid']) if len(completed) == page_size else (0, 0)
+        mock_ids = _mock_active(conn,[cfg['config_id'] for cfg in local if cfg.get('mode')=='STRATEGY'
+                                and not cfg.get('enabled',True)]) if slow else set()
     ids = {row['config_id'] for row in rows if row['state'] != 'DONE'}
     from backend.mcp.settings import maintenance_profiles
     try:
-        external_configs = maintenance_profiles()
+        if slow:
+            _external_configs = maintenance_profiles()
+        external_configs = _external_configs
     except Exception as exc:
         logger.error('Cannot load external maintenance profiles: %s', exc)
-        external_configs = []
+        external_configs = _external_configs
     # MCP profiles never enter the decision scheduler, but their owned spot
     # orders still need reconciliation after submission or while paused.
     for cfg in external_configs:
@@ -933,7 +905,7 @@ def protection_tick():
                 and time.monotonic() - _mcp_spot_maintenance_at.get(config_id, -60) >= 60
                 and _submit_maintenance(cfg)):
             _mcp_spot_maintenance_at[config_id] = time.monotonic()
-    configs = {cfg['config_id']: cfg for cfg in [*global_config.get_all_symbol_configs(), *external_configs] if cfg}
+    configs = {cfg['config_id']: cfg for cfg in [*local, *external_configs] if cfg}
     from backend.utils.position_management import management_status
     ids.update(cid for cid, cfg in configs.items()
                if cfg.get('mode', '').upper() == 'REAL'
@@ -948,7 +920,8 @@ def protection_tick():
         if cfg.get('mode', '').upper() == 'REAL' and (cfg.get('enabled', True) or cfg['config_id'] in ids | recent):
             _submit_execution_sync(cfg)
     from backend.utils.execution_stream import stop_unused_streams
-    stop_unused_streams()
+    if slow:
+        stop_unused_streams()
     if _protection_executor is None:
         _protection_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix='position-protection')
     _drop_finished_futures(_protection_futures, 'protection')
@@ -972,15 +945,18 @@ def protection_tick():
         cfg = configs.get(config_id)
         if (cfg and cfg.get('mode', '').upper() == 'STRATEGY' and not cfg.get('enabled', True)
                 and time.monotonic() - _disabled_mock_maintenance_at.get(config_id, -60) >= 60):
-            _disabled_mock_maintenance_at[config_id] = time.monotonic()
             try:
                 _protection_futures[config_id] = submit_capacity(
                     _protection_executor, 'maintenance', run_config_maintenance, cfg, critical=True)
+                _disabled_mock_maintenance_at[config_id] = time.monotonic()
             except CapacityBusy:
+                slow = False
                 continue
-    _retire_scheduler_clients(configs)
+    if slow:
+        _retire_scheduler_clients(configs)
+        _slow_due = now + 60
     _tick_background_receipts()
-    return bool(ids or mock_ids)
+    return bool(ids or was_paging or _plan_scan_cursor or _recent_plan_scan_cursor != (0,0))
 
 
 def _retire_scheduler_clients(configs):
@@ -1005,7 +981,7 @@ def _retire_scheduler_clients(configs):
             if cached:
                 _close_market_tool(cached[2])
     retire_runtime_caches()
-    for mapping in (_maintenance_run_locks, _protection_scan_progress, _execution_sync_last,
+    for mapping in (_strategy_snapshots, _maintenance_run_locks, _protection_scan_progress, _execution_sync_last,
                     _disabled_mock_maintenance_at, _mcp_spot_maintenance_at, _last_run_times):
         for cid in set(mapping) - set(configs):
             lock = _maintenance_run_locks.get(cid)
@@ -1017,15 +993,28 @@ def _retire_scheduler_clients(configs):
             _exclusive_maintenance_retry.pop(key, None)
 
 
+def _receipt_backlog(report):
+    return report.get('next_cursor') or report.get('mcp', {}).get('next_cursor')
+
+
+def _wake_receipt_backlog(future):
+    if not future.cancelled() and future.exception() is None and _receipt_backlog(future.result()):
+        from backend.utils.protection_scan import monitor_wakeup
+        monitor_wakeup.set()
+
+
 def _tick_background_receipts():
     global _background_receipt_future, _background_receipt_cursor, _background_receipt_last_at
     if _background_receipt_future is not None:
         if not _background_receipt_future.done():
             return
         try:
-            _background_receipt_cursor = _background_receipt_future.result().get('next_cursor')
+            report = _background_receipt_future.result()
+            _background_receipt_cursor = _receipt_backlog(report)
         except Exception as exc:
+            _background_receipt_cursor = None
             logger.warning('Background receipt verification failed: %s', type(exc).__name__)
+        _background_receipt_future = None
     if not _background_receipt_cursor:
         poll_interval = positive_setting('SCHEDULER_RECEIPT_POLL_SECONDS', 15)
         if time.monotonic() - _background_receipt_last_at < poll_interval:
@@ -1035,10 +1024,12 @@ def _tick_background_receipts():
     if callback is None:
         return
     try:
-        _background_receipt_last_at = time.monotonic()
         _background_receipt_future = submit_capacity(
             _get_maintenance_executor(), 'recovery', callback, critical=True,
             limit=positive_setting('RUNTIME_SCAN_BATCH_SIZE', 32), after_cursor=_background_receipt_cursor)
+        if isinstance(_background_receipt_future, concurrent.futures.Future):
+            _background_receipt_future.add_done_callback(_wake_receipt_backlog)
+        _background_receipt_last_at = time.monotonic()
     except CapacityBusy:
         _background_receipt_future = None
 
@@ -1048,14 +1039,24 @@ def _start_protection_monitor():
     if _protection_thread and _protection_thread.is_alive():
         return
     def monitor():
+        from backend.utils.protection_scan import plan_wakeup, monitor_wakeup
+        deadline = 0
         while True:
-            active = False
+            monitor_wakeup.clear()
             try:
-                active = bool(protection_tick())
+                if plan_wakeup.is_set() or time.monotonic() >= deadline:
+                    plan_wakeup.clear()
+                    active = bool(protection_tick())
+                    delay = (positive_setting('SCHEDULER_PROTECTION_ACTIVE_SECONDS', 5) if active
+                             else positive_setting('SCHEDULER_PROTECTION_IDLE_SECONDS', 30))
+                    deadline = time.monotonic() + delay
+                else:
+                    _tick_background_receipts()
             except Exception as exc:
-                logger.error(f'[PositionProtection] monitor failed: {exc}')
-            delay = positive_setting('SCHEDULER_PROTECTION_ACTIVE_SECONDS', 5) if active else positive_setting('SCHEDULER_PROTECTION_IDLE_SECONDS', 15)
-            time.sleep(delay)
+                logger.error('Protection monitor failed: %s', type(exc).__name__)
+                deadline = time.monotonic() + 5
+            monitor_wakeup.wait(min(max(0, deadline-time.monotonic()),
+                                    positive_setting('SCHEDULER_RECEIPT_POLL_SECONDS',15)))
     _protection_thread = threading.Thread(target=monitor, name='protection-monitor', daemon=True)
     _protection_thread.start()
 

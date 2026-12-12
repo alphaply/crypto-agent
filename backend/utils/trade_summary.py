@@ -22,7 +22,7 @@ _FACTS = {'contract_version', 'receipt_version', 'status', 'order_status', 'orde
           'base_margin', 'added_margin', 'cash_change',
           'enabled', 'created', 'name', 'leaderboard_visible', 'notifications_enabled', 'markets',
           'replacement_status', 'previous_order_status', 'quantity_unit', 'filled_cost', 'avg_fill_price', 'filled_at',
-          'adopted', 'protection_created', 'reset_count', 'account_epoch', 'account_status', 'interest_paid', 'sender_user_id', 'recipient_user_id',
+          'adopted', 'protection_created', 'reset_count', 'account_epoch', 'account_status', 'restriction_reason','interest_due','allowed_actions','recovery_actions','can_reset','submission', 'interest_paid', 'sender_user_id', 'recipient_user_id',
           'receipt_updated_at', 'projected_at', 'evidence_source', 'current_evidence_status', 'interest_reserve'}
 _RETIRED = ('get_trade_operation', 'get_operation', 'get_paper_operation')
 
@@ -102,7 +102,7 @@ def _project(value):
                     projected[target] = deepcopy(value[alias])
                     break
     projected = {key:item for key,item in projected.items()
-                 if item is not None or key in {'filled_amount','remaining_amount','equity'}}
+                 if item is not None or key in {'filled_amount','remaining_amount','equity','restriction_reason'}}
     if projected.get('last_known_filled_amount') == projected.get('filled_amount') and projected.get('filled_amount') is not None:
         projected.pop('last_known_filled_amount',None)
         projected.pop('last_known_fill_at',None)
@@ -169,7 +169,9 @@ def _project(value):
     if isinstance(value.get('account_summary'), dict):
         projected['account_summary'] = {key: deepcopy(item) for key, item in value['account_summary'].items()
                                         if key in {'status', 'cash', 'debt', 'equity', 'balance', 'free', 'used',
-                                                   'observed_at', 'generated_at', 'valuation_complete', 'error_code'} }
+                                                   'observed_at', 'generated_at', 'valuation_complete', 'error_code',
+                                                   'account_status','restriction_reason','interest_due','allowed_actions',
+                                                   'recovery_actions','can_reset','account_epoch'} }
     projected['details_omitted'] = True
     if value.get('operation_id'):
         projected['audit_reference'] = {'operation_id': value['operation_id']}
@@ -211,6 +213,8 @@ def render_trade_receipt(payload) -> str:
     value = _decode_receipt(payload)
     if not isinstance(value, dict):
         return str(value)
+    if value.get('error_code') in ('paper_account_restricted','paper_account_bankrupt','paper_reset_not_allowed','paper_epoch_changed') and not value.get('results'):
+        return value['message']
     # MCP and compatibility tools wrap their structured result once more.
     while 'results' not in value and 'result' in value and not value.get('action'):
         nested = _decode_receipt(value['result'])

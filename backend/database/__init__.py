@@ -113,7 +113,7 @@ def get_mock_account(config_id, symbol):
 def update_mock_account_balance(config_id, symbol, realized_pnl):
     """更新模拟账户余额，处理爆仓逻辑，并记录一条流水（以 realized_pnl 触发）。
     注意：这条快照仅作为余额变动点保留，未实现盈亏/总权益字段默认与余额相同；
-    调度器会在每分钟调用 save_mock_equity_snapshot 写入包含未实现盈亏的完整快照。
+    调度器会在持仓变化或距上次成功写入满五分钟时调用 save_mock_equity_snapshot 写入包含未实现盈亏的完整快照。
     """
     return _mock_trading_store.update_account_balance(config_id, symbol, realized_pnl)
 

@@ -118,3 +118,7 @@ uv run pytest tests -q --tb=short --maxfail=10 --junitxml=data/test-temp/postgre
 最终严格 OpenSpec 校验、SQLite 引用审查及 diff 检查结果随最终回归补充。运行 SQLite 驱动仅保留在旧上传副本的只读分析中；`sqlite_blob.py` 只是兼容模块名，内容已是原生 PG 字节查询。
 
 服务器首次切换及以后 push 后的操作见 [部署指南](DEPLOYMENT_GUIDE.md)。镜像发布与服务器更新是两个独立步骤。
+
+## 0021–0023 升级说明
+
+停写后比对升级前后现金、本金、已扣利息、周期、仓位、订单、原回执哈希和日结唯一键。复查活跃关系、统计覆盖、未决原因和重复运行的事件数。用隔离库执行 tests/test_paper_work_migration.py。未决任务不得按成功切换。

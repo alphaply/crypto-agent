@@ -93,6 +93,10 @@ class CapacityLease:
             if not self.critical:
                 self.manager.ordinary -= 1
             self.manager.condition.notify_all()
+            wake = getattr(self.manager, '_agent_waiter', None)
+            if wake and self.manager._can_start('agent',False):
+                self.manager._agent_waiter = None
+                wake.set()
 
 
 class ByteLease:
@@ -166,6 +170,13 @@ class CapacityManager:
                    wait_seconds=positive_setting('RUNTIME_CAPACITY_QUEUE_SECONDS', 2.0, minimum=0),
                    role_limits=limits,
                    limits_enabled=capacity_limits_enabled())
+
+    def wake_agent_on_release(self,event):
+        with self.condition:
+            if self._can_start('agent',False) and not self.tickets:
+                event.set()
+            else:
+                self._agent_waiter = event
 
     def _can_start(self, role, critical):
         return not self.limits_enabled or (sum(self.active.values()) < self.total and self.active[role] < self.role_limits[role]

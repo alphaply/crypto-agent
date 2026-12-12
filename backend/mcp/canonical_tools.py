@@ -2,14 +2,11 @@
 from __future__ import annotations
 
 import json
-import time
-from functools import partial
 from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, StrictInt, StrictFloat
 
-from . import paper, paper_batch, paper_competition, paper_market, paper_orders, service, store
-from .resilience import run
+from . import paper, paper_batch, paper_market, paper_orders, service, store
 from .tools import OperationId, _register
 from backend.utils.spot_config_guard import serialized_spot_execution
 from backend.agent.trade_guidance import TRADE_ARGUMENT_GUIDANCE, describe_trade_tool
@@ -42,6 +39,8 @@ _RECORD_FIELDS = {
     'quantity_conflicts', 'uncovered', 'execution_guaranteed',
     'error_code', 'reason', 'reason_code', 'created', 'enabled', 'markets', 'name',
     'leaderboard_visible', 'notifications_enabled', 'stop_loss', 'take_profit',
+    'restriction_reason','interest_due','allowed_actions','recovery_actions','can_reset',
+    'interest_due_after','interest_due_before','previous_status','cash_before','cash_after','debt_after',
     'delivery_key', 'interest', 'borrowed', 'repaid', 'debt', 'cash', 'reset_count', 'account_epoch', 'account_status', 'interest_paid', 'sender_user_id', 'recipient_user_id',
 }
 
@@ -49,7 +48,7 @@ _RECORD_FIELDS = {
 def _compact_record(value):
     if not isinstance(value, dict):
         return value
-    projected = {key: item for key, item in value.items() if key in _RECORD_FIELDS and item is not None}
+    projected = {key: item for key, item in value.items() if key in _RECORD_FIELDS and (item is not None or key=='restriction_reason')}
     for key in ('payload', 'order', 'fill'):
         if isinstance(value.get(key), dict):
             projected[key] = _compact_record(value[key])
@@ -183,15 +182,22 @@ def context(caller, user_id=None):
         namespace = paper.require(caller)
         config = paper.settings()
         capabilities = capabilities_for_config({**config, 'mode': 'PAPER', 'market_type': 'paper'}, engine='paper')
+        from .paper_invocation import scoped
+        from .paper_lifecycle import RULES
         account_capabilities = None
+        state = {}
         if user_id is not None:
             account = paper.get_account(caller, user_id)
             account_capabilities = {key: account[key] for key in ('user_id', 'enabled', 'markets', 'leverage', 'account_status', 'account_epoch', 'reset_count')}
             capabilities = capabilities_for_config({**config, **account, 'mode': 'PAPER', 'market_type': 'paper'}, engine='paper')
-            if account['account_status'] == 'bankrupt':
-                capabilities = {**capabilities, 'actions': []}
-        return {'execution_mode': 'paper', 'namespace': namespace, 'settings': config,
-                'account_rules': {'transfer_currency': 'USDT', 'bankrupt_can_receive': True,
+            state = scoped(account,caller)
+            account_capabilities.update(state)
+            permitted = {'active': ('open','close','edit','cancel','protect'),
+                         'restricted': ('close','edit','cancel','protect'), 'bankrupt': ('cancel',)}
+            capabilities = {**capabilities,'actions':[verb for verb in permitted[account['account_status']]
+                            if verb in _permitted_actions(capabilities,caller)]}
+        return {**state,'execution_mode': 'paper', 'namespace': namespace, 'settings': config,
+                'account_rules': {'lifecycle': RULES, 'transfer_currency': 'USDT', 'bankrupt_can_receive': True,
                                   'bankrupt_can_send': False, 'interest_settlement': '00:00 Asia/Shanghai; simple on unpaid principal',
                                   'fee_rules': (
                                       f"Single-side trading fee = fill notional * {config['fee_rate']} ({config['fee_rate'] * 100:.4g}%) on both entry and exit. "
@@ -255,14 +261,16 @@ def account_state(caller, profile_id=None, user_id=None, symbol=None, include=No
             if not exists:
                 raise ValueError('Paper account does not exist; create it first via configure_paper_account(action="create", user_id=..., operation_id=...)')
             result['performance'] = statistics(caller['paper_namespace'], user_id, period or 'current_cycle')
-            if set(facets) == {'performance'}:
-                return result
         view = paper.get_account(caller, user_id)
+        from .paper_invocation import scoped
+        result.update(scoped(view,caller))
+        if set(facets) == {'performance'}:
+            return result
         result.update(account_status=view['account_status'], account_epoch=view['account_epoch'], reset_count=view['reset_count'],
                       filter=view['filter'], completeness=view['completeness'],
                       valuation_status=view['valuation_status'], oldest_mark_at=view['oldest_mark_at'])
         if 'balances' in facets:
-            result['balances'] = {key: view[key] for key in ('cash', 'available_cash', 'reserved_cash', 'debt', 'equity', 'net_equity', 'used_margin', 'interest_reserve')}
+            result['balances'] = {key: view[key] for key in ('cash', 'available_cash', 'reserved_cash', 'debt', 'equity', 'net_equity', 'used_margin', 'interest_reserve','interest_due')}
         if 'positions' in facets:
             result.update(positions=[row for row in view['positions'] if not symbol or row['symbol'] == symbol],
                           spot=[row for row in view['spot'] if not symbol or row['symbol'] == symbol], oldest_mark_at=view['oldest_mark_at'])
@@ -287,6 +295,8 @@ def account_state(caller, profile_id=None, user_id=None, symbol=None, include=No
 def records(caller, record_type, profile_id=None, user_id=None, symbol=None, order_id=None, state='open', limit=50, offset=0, detail=False):
     is_paper = _scope(caller, profile_id, user_id)
     if is_paper:
+        from .paper_invocation import scoped
+        financial = scoped(paper.get_account(caller,user_id),caller)
         if record_type in {'orders', 'order'}:
             if record_type == 'order' and not order_id:
                 raise ValueError('order_id is required')
@@ -294,11 +304,11 @@ def records(caller, record_type, profile_id=None, user_id=None, symbol=None, ord
                                               offset=offset, symbol=symbol,
                                               order_id=order_id if record_type == 'order' else None)
             if record_type == 'order':
-                return {'record_type': record_type, 'order': page['order'] if detail else _compact_record(page['order'])}
+                return {**financial,'record_type': record_type, 'order': page['order'] if detail else _compact_record(page['order'])}
         else:
             page = paper.history_page(caller, user_id, limit=limit, offset=offset,
                                       record_type=record_type, symbol=symbol)
-        return {**page, 'record_type': record_type,
+        return {**financial,**page, 'record_type': record_type,
                 'items': page['items'] if detail else [_compact_record(row) for row in page['items']]}
     resource = {'orders': 'orders', 'order': 'order', 'fills': 'trade_history', 'history': 'trade_history'}[record_type]
     if record_type == 'orders' and state != 'open':
@@ -396,39 +406,11 @@ def configure(caller, user_id, operation_id, action, name=None, leverage=None, l
 
 
 def register(server):
-    async def invoke(fn, *args, write=False, tool_name=None, target_user_id=None, **kwargs):
-        caller = service.principal()
-        started = time.monotonic()
-        is_paper_caller = caller.get('key_type') == 'paper'
-        ns = caller.get('paper_namespace') if is_paper_caller else None
-        resolved_uid = target_user_id
-        if resolved_uid is None and args and fn.__name__ in {'account_state', 'records', 'configure', 'transfer', 'manage', 'context'}:
-            # context(caller, user_id), account_state(caller, profile_id, user_id), records(caller, record_type, profile_id, user_id)
-            if fn.__name__ in {'context', 'configure', 'transfer', 'manage'}:
-                resolved_uid = args[0] if len(args) >= 1 and isinstance(args[0], str) else None
-            elif fn.__name__ == 'account_state':
-                resolved_uid = args[1] if len(args) >= 2 and isinstance(args[1], str) else None
-            elif fn.__name__ == 'records':
-                resolved_uid = args[2] if len(args) >= 3 and isinstance(args[2], str) else None
-        try:
-            result = await run('execute' if write else 'read', partial(fn, caller, *args, **kwargs), label=fn.__name__)
-        except Exception as exc:
-            if is_paper_caller:
-                from .paper_analytics import record_call
-                record_call(ns, caller.get('id'), tool_name or fn.__name__, 'error',
-                            user_id=resolved_uid, duration_ms=(time.monotonic() - started) * 1000, error=str(exc))
-            raise
-        if is_paper_caller:
-            from .paper_analytics import record_call
-            status_val = 'error' if isinstance(result, dict) and result.get('status') in {'failed', 'rejected'} else 'ok'
-            record_call(ns, caller.get('id'), tool_name or fn.__name__, status_val,
-                        user_id=resolved_uid, duration_ms=(time.monotonic() - started) * 1000,
-                        error=result.get('error') if isinstance(result, dict) and status_val == 'error' else None)
-        return result
+    from .paper_invocation import invoke
 
     async def get_trading_context(user_id: str | None = None) -> dict:
         """Read authorized profiles/capabilities or paper rules and your bot identity. Does not claim or create accounts."""
-        return await invoke(context, user_id, tool_name='get_trading_context', target_user_id=user_id)
+        return await invoke(context, user_id, tool_name='get_trading_context', user_id=user_id)
 
     async def search_symbols(profile_id: str | None = None, keyword: str = '', quote: str = '',
                              market_type: Literal['spot', 'swap'] | None = None,
@@ -468,7 +450,7 @@ def register(server):
                                 period: Literal['current_cycle', '7d', '30d', 'all'] | None = None) -> dict:
         """Read only needed account facets (balances, positions, inventory, orders, performance) to keep responses compact and fast."""
         return await invoke(account_state, profile_id, user_id, symbol, include, period,
-                            tool_name='get_account_state', target_user_id=user_id)
+                            tool_name='get_account_state', user_id=user_id)
 
     async def get_trade_records(record_type: Literal['orders', 'order', 'fills', 'history'], profile_id: str | None = None,
                                 user_id: str | None = None, symbol: str | None = None, order_id: str | None = None,
@@ -477,7 +459,7 @@ def register(server):
                                 offset: Annotated[StrictInt, Field(ge=0, le=10000)] = 0, detail: StrictBool = False) -> dict:
         """Inspect compact orders, one exact order, fills or history; detail=true retains full records. order_id differs from operation_id."""
         return await invoke(records, record_type, profile_id, user_id, symbol, order_id, state, limit, offset, detail,
-                            tool_name='get_trade_records', target_user_id=user_id)
+                            tool_name='get_trade_records', user_id=user_id)
 
     async def execute_trade_actions(operation_id: OperationId, contract_version: Literal[2, 3], actions: list[dict],
                                     profile_id: str | None = None, user_id: str | None = None, symbol: str | None = None,
@@ -503,7 +485,7 @@ def register(server):
             request['actions'] = [item.model_dump(exclude_none=True) for item in parsed_actions]
             return await invoke(service.execute, profile_id, symbol, 'execute_trade_actions', request, operation_id, write=True)
         raw = await invoke(paper_batch.execute, user_id, request, operation_id, write=True,
-                           tool_name='execute_trade_actions', target_user_id=user_id) if is_paper else await invoke(execute_live, profile_id, symbol, request, operation_id, write=True)
+                           tool_name='execute_trade_actions', user_id=user_id) if is_paper else await invoke(execute_live, profile_id, symbol, request, operation_id, write=True)
         from backend.agent.unified_trading import compact_trade_receipt
         return {**compact_trade_receipt(raw), **({'persistence_pending': True} if raw.get('persistence_pending') else {})}
 
@@ -514,13 +496,13 @@ def register(server):
                                       notifications_enabled: StrictBool | None = None) -> dict:
         """Create without resetting, update preferences, or reset a bankrupt user ONLY after their own explicit 下海 request. Bot accounts cannot reset."""
         return await invoke(configure, user_id, operation_id, action, name, leverage, leaderboard_visible, notifications_enabled,
-                            write=True, tool_name='configure_paper_account', target_user_id=user_id)
+                            write=True, tool_name='configure_paper_account', user_id=user_id)
 
     async def paper_transfer(user_id: str, recipient_user_id: str, amount: Annotated[StrictFloat, Field(gt=0, allow_inf_nan=False)], operation_id: OperationId) -> dict:
         """Transfer positive USDT from the authorized sender to a stable recipient ID in this namespace. Borrowed free funds may be sent. Bankrupt accounts may receive but cannot send. Bot aid uses only bot_user_id funds."""
         from .paper_lifecycle import transfer
         return await invoke(transfer, user_id, recipient_user_id, amount, operation_id,
-                            write=True, tool_name='paper_transfer', target_user_id=user_id)
+                            write=True, tool_name='paper_transfer', user_id=user_id)
 
     async def adjust_paper_position(user_id: str, position_id: Annotated[str, Field(min_length=1, max_length=160)],
                                     operation_id: OperationId, action: Literal['set_leverage', 'add_margin', 'reduce_margin'],
@@ -530,7 +512,7 @@ def register(server):
         from .paper_positions import manage
         return await invoke(manage, user_id, position_id, operation_id, action=action,
                             leverage=leverage, amount=amount, write=True,
-                            tool_name='adjust_paper_position', target_user_id=user_id)
+                            tool_name='adjust_paper_position', user_id=user_id)
 
     execute_trade_actions.__doc__ = TRADE_ARGUMENT_GUIDANCE
 

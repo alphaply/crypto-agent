@@ -25,6 +25,7 @@ def test_non_real_management_profiles_do_not_become_orphan_live_plans(financial_
                      ('missing-owner', 'ETH/USDT:USDT', 'LONG', json.dumps({'state': 'ACTIVE'})))
         conn.commit()
     monkeypatch.setattr(scheduler.global_config, 'get_all_symbol_configs', lambda: configs)
+    monkeypatch.setattr(scheduler,'_slow_due',0)
     monkeypatch.setattr(settings, 'maintenance_profiles', lambda: [spot_profile])
     monkeypatch.setattr(scheduler, '_submit_execution_sync', lambda _: None)
     spot_jobs = []

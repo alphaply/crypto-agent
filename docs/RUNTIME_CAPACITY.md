@@ -50,3 +50,7 @@ TTL、空闲退休和显式关闭释放缓存。活动锁与用户引用保持�
 仓库 Compose 不再设置 CPU/内存/swap 配额。推镜像不会修改服务器 Compose 或已运行容器配额；需同步该修改并重建相应容器，见 [部署指南](DEPLOYMENT_GUIDE.md)。数据库迁移仍须在新程序启动前完成。
 
 旧容量 profile 和 [验收记录](CAPACITY_VERIFICATION.md) 保留为历史测量，不代表本版本强制阈值。事务规则见 [PostgreSQL 并发](POSTGRES_CONCURRENCY.md)，监控见 [资源诊断](RESOURCE_DIAGNOSTICS.md)。
+
+## 0021–0023 升级说明
+
+RESOURCE_SAMPLE_SECONDS 默认 30 秒，可显式设置为 3。实盘保护活跃时默认 5 秒，空闲 30 秒，回执空闲检查 15 秒，策略权益快照每 5 分钟或成交变化后记录。独立 1m 检查仍按分钟运行。私有成交流等待 5 秒，事件到达立即入账，REST 仍独立补齐。

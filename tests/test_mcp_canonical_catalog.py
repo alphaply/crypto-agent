@@ -40,7 +40,7 @@ def test_paper_catalog_does_not_publish_live_parameters(ledger, monkeypatch):
     execution = next(tool for tool in asyncio.run(server.list_tools()) if tool.name == 'execute_trade_actions')
     assert execution.inputSchema['properties']['contract_version']['const'] == 3
     assert 'discriminator' in execution.inputSchema['properties']['actions']['items']
-    assert 'action (not action_type)' in execution.description
+    assert 'action 可用值为' in execution.description
     edit = execution.inputSchema['$defs']['UnifiedEditAction']
     assert 'order_id' in edit['required']
     assert 'query open orders' in edit['properties']['order_id']['description']
@@ -112,7 +112,7 @@ def test_live_sdk_missing_close_side_rejects_entire_batch_before_any_dispatch(co
     from test_mcp_tool_contracts import enable_independent_profile
     _, _, dispatch, server = contracts
     enable_independent_profile()
-    with pytest.raises(ToolError, match='close.side is required'):
+    with pytest.raises(ToolError, match='close.side is required' if version==2 else '第 2 项平仓缺少 side'):
         call(server, 'execute_trade_actions', {'profile_id': 'swap', 'symbol': 'ETH/USDT:USDT',
              'operation_id': 'close-missing-side', 'contract_version': version, 'actions': [
                  {'action': 'cancel', 'order_id': 'algo:current', 'reason': 'replace stop'},

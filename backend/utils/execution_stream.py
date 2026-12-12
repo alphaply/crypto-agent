@@ -20,7 +20,7 @@ async def consume(client, ledger, stop):
     try:
         while not stop.is_set():
             try:
-                trades = await asyncio.wait_for(client.watch_my_trades(ledger.symbol), timeout=1)
+                trades = await asyncio.wait_for(client.watch_my_trades(ledger.symbol), timeout=5)
                 ledger.ingest(trades or [])
                 if trades:
                     try:
@@ -43,6 +43,16 @@ async def consume(client, ledger, stop):
         await client.close()
 
 
+def _stop(worker):
+    worker['stop'].set()
+    task = worker.get('task')
+    if task and not task.done():
+        try:
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass  # Loop already shut down.
+
+
 def ensure_stream(mt, *, symbol: str | None = None):
     if mt.runtime_config.get('mode', '').upper() != 'REAL' or mt.market_type != 'swap':
         return
@@ -59,7 +69,7 @@ def ensure_stream(mt, *, symbol: str | None = None):
             _workers[key]['seen'] = time.monotonic()
             return
         if key in _workers:
-            _workers[key]['stop'].set()
+            _stop(_workers[key])
             if _workers[key]['thread'].is_alive():
                 return False
             _workers.pop(key)
@@ -68,7 +78,7 @@ def ensure_stream(mt, *, symbol: str | None = None):
         except CapacityBusy:
             return False
         try:
-            retained = reserve_bytes('stream', 8 * 1024 * 1024)
+            retained = reserve_bytes('stream', positive_setting('RUNTIME_STREAM_BYTES', 8 * 1024 * 1024))
         except BaseException:
             lease.release()
             return False
@@ -85,9 +95,12 @@ def ensure_stream(mt, *, symbol: str | None = None):
                            'timeout': ex.timeout}
                 ledger = ExecutionLedger(ex, mt.config_id, stream_symbol)
                 client = getattr(pro, name)(options)
+                _workers[key]['task'] = asyncio.current_task()
                 await consume(client, ledger, stop)
             try:
                 asyncio.run(start())
+            except asyncio.CancelledError:
+                pass
             except Exception as exc:
                 logger.warning(f'User-trade stream stopped ({type(exc).__name__}); periodic REST will continue')
             finally:
@@ -114,6 +127,6 @@ def stop_unused_streams():
         for old_key, worker in list(_workers.items()):
             cfg = config.get_config_by_id(worker.get('config_id')) if worker.get('config_id') else None
             if not cfg or time.monotonic() - worker['seen'] > 180:
-                worker['stop'].set()
+                _stop(worker)
                 if not worker['thread'].is_alive():
                     del _workers[old_key]

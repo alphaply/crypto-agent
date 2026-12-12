@@ -15,6 +15,10 @@ def spot_history_points(conn, config_id: str, symbols: list[str]) -> list[dict]:
           ON b.config_id=d.config_id AND b.symbol=d.symbol AND b.revision=d.cost_basis_revision
         WHERE d.config_id=%s AND d.symbol IN ({placeholders})
         ORDER BY d.snapshot_date,d.symbol''', (config_id, *symbols)).fetchall()
+    return holding_points(rows,symbols)
+
+
+def holding_points(rows,symbols):
     dates = {}
     for row in rows:
         dates.setdefault(row['snapshot_date'], []).append(storage.record(row))

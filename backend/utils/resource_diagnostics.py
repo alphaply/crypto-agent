@@ -193,7 +193,7 @@ class ResourceCollector:
         if role not in {'web', 'scheduler', 'verification'}:
             raise ValueError('Unknown resource collector role')
         self.role, self.reader, self.directory = role, reader, Path(directory)
-        self.interval = interval if interval is not None else _finite_environment('RESOURCE_SAMPLE_SECONDS', 3, 0.1)
+        self.interval = interval if interval is not None else _finite_environment('RESOURCE_SAMPLE_SECONDS', 30, 0.1)
         self.max_bytes = max_bytes if max_bytes is not None else _finite_environment('RESOURCE_EVIDENCE_BYTES', 1024 * 1024, 1024, integer=True)
         self.backups = backups if backups is not None else _finite_environment('RESOURCE_EVIDENCE_FILES', 4, 1, integer=True)
         self.buffer_size = buffer_size if buffer_size is not None else _finite_environment('RESOURCE_STAGE_BUFFER', 64, 1, integer=True)

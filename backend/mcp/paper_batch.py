@@ -94,6 +94,16 @@ def _serialized_batch(function):
     return wrapped
 
 
+def _summarize(payload):
+    from .paper_lifecycle import fields
+    for item in payload['results']:
+        if 'account_status' in item:
+            payload.update(fields(item))
+        if item.get('error_code','') in ('paper_account_restricted','paper_account_bankrupt','paper_epoch_changed'):
+            for key in ('error_code','error','message'):
+                payload.setdefault(key,item.get(key))
+
+
 def _action_receipt(raw, action):
     # The immutable atomic child owns the full account evidence. Repeating it
     # in every parent step grows quadratically during progress updates.
@@ -124,6 +134,9 @@ def record_child_commit(conn, receipt):
     item = payload['results'][index]
     item.update(_action_receipt(receipt, action), index=index, action=action,
                 operation_id=receipt['operation_id'], attempted=True)
+    _summarize(payload)
+    if 'account' in (payload.get('request', {}).get('include') or []) and 'account' in receipt:
+        payload['account_summary'] = receipt['account']
     _save(conn, namespace, user_id, parent_id, payload)
 
 
@@ -172,12 +185,14 @@ def _recover(conn, row, active=None):
             # Account mutation and child receipt are one transaction. No receipt
             # after the worker has ended proves that this transaction did not commit.
             item.update(status='failed', error_code='worker_interrupted', submission='not_submitted')
+    _summarize(payload)
     payload['status'] = 'pending' if active else 'failed' if payload.get('error') and not any(item.get('attempted') for item in payload['results']) else _status(payload['results'])
     if not active:
         for item in payload['results']:
             if was_running and not item.get('attempted'):
                 item.update(status='not_executed', reason='Original worker ended; replay does not resume the tail')
-        _save(conn, row['namespace'], row['user_id'], row['operation_id'], payload)
+        if _encode(payload).encode() != row['payload'] or was_running:
+            _save(conn, row['namespace'], row['user_id'], row['operation_id'], payload)
     return payload
 
 
@@ -320,6 +335,7 @@ def execute(caller, user_id, request, operation_id):
                 preflight_actions(conn, paper._get(conn, namespace, user_id), parsed.actions)
             policy = parsed.execution_policy or 'stop_on_error'
             halted = False
+            include_account = 'account' in (getattr(parsed, 'include', None) or [])
             for index, action in enumerate(parsed.actions):
                 item = items[index]
                 dependencies = getattr(action, 'depends_on', None) or []
@@ -339,6 +355,8 @@ def execute(caller, user_id, request, operation_id):
                 step_token = _step.set((namespace, user_id, operation_id, index, item['action']))
                 try:
                     result = _dispatch(caller, user_id, action, item['operation_id'])
+                    if include_account and 'account' in result:
+                        payload['account_summary'] = result['account']
                     item.update(_action_receipt(result, item['action']), index=index, action=item['action'], attempted=True)
                 except Exception as exc:
                     # Any account mutation has an atomic child receipt. Recover
@@ -348,9 +366,18 @@ def execute(caller, user_id, request, operation_id):
                             saved = one(conn, 'paper_operations', 'result', 'namespace=%s AND user_id=%s AND operation_id=%s',
                                         (namespace, user_id, item['operation_id']), identity='committed paper child')
                         if saved:
+                            if include_account and 'account' in saved:
+                                payload['account_summary'] = saved['account']
                             item.update(_action_receipt(saved, item['action']))
                         else:
-                            item.update(status='failed', error=str(exc), submission='not_submitted')
+                            from .paper_lifecycle import StateError
+                            if isinstance(exc,StateError):
+                                item.update(exc.data)
+                                if include_account and 'account_status' in exc.data:
+                                    from .paper_lifecycle import fields
+                                    payload['account_summary'] = fields(exc.data)
+                            else:
+                                item.update(status='failed', error=str(exc), submission='not_submitted')
                     except Exception:
                         item.update(status='unknown', error=str(exc), error_code='commit_evidence_unavailable',
                                     recovery=payload['recovery'])
@@ -358,12 +385,8 @@ def execute(caller, user_id, request, operation_id):
                     _step.reset(step_token)
                     execution_epoch.reset(epoch_token)
                 halted = policy == 'stop_on_error' and item['status'] in {'failed', 'pending', 'unknown'}
+            _summarize(payload)
             payload['status'] = _status(items)
-            if 'account' in (getattr(parsed, 'include', None) or []):
-                try:
-                    payload['account_summary'] = paper.get_account(caller, user_id)
-                except Exception as exc:
-                    payload['account_summary'] = {'status': 'failed', 'error': str(exc)}
         except Exception as exc:
             payload.update(status=_status(items) if any(item['attempted'] for item in items) else 'failed', error=str(exc))
         try:
@@ -403,7 +426,7 @@ def recover_pending():
                 skipped.append(record['rowid'])
         more = len(records) > batch_size()
         next_cursor = records[min(len(records), batch_size()) - 1]['rowid'] if records else cursor
-        conn.execute('INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES(%s,%s,%s) ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor,payload=excluded.payload',
+        conn.execute('INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES(%s,%s,%s) ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor,payload=excluded.payload WHERE paper_scan_progress.cursor IS DISTINCT FROM excluded.cursor',
                      ('batch-recovery', next_cursor if more else 0, '{}'))
         conn.commit()
     return {'refreshed': refreshed, 'skipped_records': skipped, 'scan_complete': not more, 'next_cursor': next_cursor if more else None}

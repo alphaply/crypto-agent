@@ -77,7 +77,8 @@ class MockTradingStore:
             except storage.Error:
                 raise
             except Exception as exc:
-                self._logger.error(f"❌ DB Error (save_mock_equity_snapshot): {exc}")
+                self._logger.error("Mock equity snapshot failed: %s", type(exc).__name__)
+                raise
         return total_equity
 
     def get_equity_history(self, config_id, days=30, symbol=None, include_fallback=True):
@@ -467,7 +468,7 @@ class MockTradingStore:
             cursor = conn.cursor()
             query = (
                 "SELECT order_id, symbol, side, price, amount, stop_loss, take_profit FROM mock_orders "
-                "WHERE config_id = %s AND status='OPEN' AND COALESCE(is_filled, 0) = 1"
+                "WHERE config_id = %s AND status='OPEN' AND COALESCE(is_filled, 0) = 1 AND execution_mode IS DISTINCT FROM 'independent_exits'"
             )
             params = [str(config_id)]
             if symbol:
@@ -475,11 +476,10 @@ class MockTradingStore:
                 params.append(symbol)
             rows = cursor.execute(query, tuple(params)).fetchall()
             result = [storage.record(row) for row in rows]
-            if 'mock_positions' in storage.table_names(conn):
-                query='SELECT episode_id AS order_id,symbol,CASE side WHEN \'LONG\' THEN \'BUY\' ELSE \'SELL\' END AS side,entry_price AS price,quantity AS amount,NULL AS stop_loss,NULL AS take_profit FROM mock_positions WHERE config_id=%s AND quantity>0'
-                params=[str(config_id)]
-                if symbol:
-                    query+=' AND symbol=%s'
-                    params.append(symbol)
-                result.extend(storage.record(row) for row in cursor.execute(query,params))
+            query='SELECT episode_id AS order_id,symbol,CASE side WHEN \'LONG\' THEN \'BUY\' ELSE \'SELL\' END AS side,entry_price AS price,quantity AS amount,NULL AS stop_loss,NULL AS take_profit FROM mock_positions WHERE config_id=%s AND quantity>0'
+            params=[str(config_id)]
+            if symbol:
+                query+=' AND symbol=%s'
+                params.append(symbol)
+            result.extend(storage.record(row) for row in cursor.execute(query,params))
             return result

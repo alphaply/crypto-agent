@@ -31,6 +31,8 @@ _ACTION_LABELS = {
     'order_cancelled': '撤单',
     'order_rejected': '拒单',
     'liquidation': '爆仓',
+    'interest_restricted': '欠息受限',
+    'interest_restriction_lifted': '恢复正常',
     'bankruptcy': '破产',
     'bankruptcy_recovered': '恢复正常',
     'interest': '扣息',
@@ -49,7 +51,8 @@ _STATE_LABELS = {
     'canceled': '已撤销',
     'rejected': '已拒绝',
     'active': '正常',
-    'bankrupt': '破产冻结',
+    'restricted': '欠息受限',
+    'bankrupt': '破产',
     'complete': '完整',
     'partial': '部分',
     'incomplete': '不完整',
@@ -261,6 +264,9 @@ def _format_account_state(result: dict) -> str:
     if result.get('account_epoch') is not None or result.get('reset_count') is not None:
         header += f" | 第 {result.get('account_epoch', 0)} 轮 / 下海 {result.get('reset_count', 0)} 次"
     lines = [header]
+    if mode == 'paper' and 'interest_due' in result:
+        actions = ', '.join(result.get('allowed_actions') or []) or '无'
+        lines.append(f"未清欠息 {_fmt_num(result['interest_due'])} USDT，可用动作 {actions}")
 
     completeness = result.get('completeness') if isinstance(result.get('completeness'), dict) else {}
     if completeness.get('valuation') == 'incomplete' or result.get('valuation_status') == 'incomplete':
@@ -377,12 +383,15 @@ def _format_trading_context(result: dict) -> str:
             '支持动作: ' + ', '.join(str(a) for a in (result.get('allowed_actions') or [])),
         ]
         rules = result.get('account_rules') if isinstance(result.get('account_rules'), dict) else {}
+        if rules.get('lifecycle'):
+            lines.append(rules['lifecycle'])
         if rules.get('fee_rules'):
             lines.append('手续费规则: ' + str(rules['fee_rules']))
         if rules.get('sizing_rules'):
             lines.append('下单口径: ' + str(rules['sizing_rules']))
         acct_caps = result.get('account_capabilities')
         if isinstance(acct_caps, dict):
+            lines.append(f"未清欠息 {acct_caps.get('interest_due')} USDT，可用动作 {', '.join(acct_caps.get('allowed_actions', []))}")
             lines.append(
                 f"指定账户({acct_caps.get('user_id', '—')}): 状态 {_label_state(acct_caps.get('account_status'))} | "
                 f"默认杠杆 {_fmt_num(acct_caps.get('leverage'))}× | 市场 {','.join(acct_caps.get('markets') or [])} | "

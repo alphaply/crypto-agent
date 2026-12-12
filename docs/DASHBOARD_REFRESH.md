@@ -22,3 +22,7 @@
 `uv run python -m pytest tests -q`；`npm run lint --prefix frontend`；`npm run test:dashboard --prefix frontend`；`npm run test:chat --prefix frontend`；`npm run build --prefix frontend`。
 
 调度回归覆盖时段切换、跨日、暂停、DCA 补执行与 ISO 跨年周。浏览器使用隔离 SQLite 与模拟行情检查 390px 手机和 1440px 桌面、深浅主题、规则展开、交易对切换及失败提示；线上页面仅用于读取现状。
+
+## 0021–0023 升级说明
+
+GET /api/public/dashboard 在 agent_summaries 中追加 latest_equity、return_pct 和 position_summary。权益和收益率使用同一口径。缺值为 null，不能回退到图表尾点。持仓按配置批读本地资料，失败或过期保留未知，不在 GET 连接交易所。

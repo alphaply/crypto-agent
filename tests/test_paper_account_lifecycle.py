@@ -70,18 +70,21 @@ def test_transfer_transaction_rolls_back_both_sides(ledger, monkeypatch):
     assert paper.get_account(caller, 'a')['cash'] == paper.get_account(caller, 'b')['cash'] == 1000
 
 
-def test_bankruptcy_allows_receiving_but_only_explicit_reset_unfreezes(ledger):
+def test_bankruptcy_allows_receiving_and_recovers_only_above_zero(ledger):
     caller, _, _ = ledger
-    create(caller, 'a'); create(caller, 'b')
-    paper.admin_update('qqbot', 'a', paper.AccountUpdate(cash=-7))
-    assert paper.get_account(caller, 'a')['account_status'] == 'bankrupt'
-    lifecycle.transfer(caller, 'b', 'a', 100, 'help-bankrupt-user')
-    assert paper.get_account(caller, 'a')['account_status'] == 'bankrupt'
-    for action in ('borrow', 'repay'):
-        with pytest.raises(ValueError, match='bankrupt'):
-            paper.bank(caller, 'a', action, 1, 'frozen-' + action)
-    with pytest.raises(ValueError, match='bankrupt'):
-        lifecycle.transfer(caller, 'a', 'b', 1, 'frozen-transfer')
+    create(caller,'a')
+    create(caller,'b')
+    paper.admin_update('qqbot','a',paper.AccountUpdate(cash=-7))
+    for amount in (4,3):
+        lifecycle.transfer(caller,'b','a',amount,f'help-bankrupt-{amount}')
+        view = paper.get_account(caller,'a')
+        assert view['account_status']=='bankrupt' and view['can_reset']
+    with pytest.raises(ValueError,match='已破产'):
+        lifecycle.transfer(caller,'a','b',1,'blocked-transfer')
+    lifecycle.transfer(caller,'b','a',.00000001,'help-bankrupt-positive')
+    assert paper.get_account(caller,'a')['account_status']=='active'
+    assert sum(e['kind']=='bankruptcy_recovered' for e in paper.history(caller,'a'))==1
+    paper.admin_update('qqbot','a',paper.AccountUpdate(cash=0))
     reset = lifecycle.reset(caller, 'a', 'explicit-reset-a')
     assert reset['account']['cash'] == 1000
     assert reset['reset_count'] == reset['account_epoch'] == 1
@@ -142,7 +145,7 @@ def test_reset_ends_old_orders_and_rejects_old_execution_epoch(ledger):
     assert paper_orders.get_orders(caller, 'a')['orders'] == []
     token = lifecycle.execution_epoch.set(0)
     try:
-        with pytest.raises(ValueError, match='cycle changed'):
+        with pytest.raises(ValueError, match='账户周期已变化'):
             paper.bank(caller, 'a', 'borrow', 1, 'stale-cycle-action')
     finally:
         lifecycle.execution_epoch.reset(token)
@@ -172,7 +175,7 @@ def test_bot_transfers_both_directions_and_cannot_reset(ledger):
     lifecycle.transfer(caller, bot, 'a', 50, 'bot-helps-user-a')
     assert paper.get_account(caller, 'a')['cash'] == 1025
     paper.admin_update('qqbot', bot, paper.AccountUpdate(cash=-1))
-    with pytest.raises(ValueError, match='bankrupt user'):
+    with pytest.raises(ValueError, match='仅符合破产条件'):
         lifecycle.reset(caller, bot, 'bot-cannot-reset')
 
 
@@ -209,7 +212,7 @@ def test_reset_during_a_legacy_quote_cannot_trade_new_funds(ledger, monkeypatch)
         lifecycle.reset(caller, 'a', 'reset-during-quote')
         return quote
     monkeypatch.setattr(paper_orders, 'get_quote', delayed_quote)
-    with pytest.raises(ValueError, match='cycle changed'):
+    with pytest.raises(ValueError, match='账户周期已变化'):
         paper.trade(caller, 'a', 'spot', 'BTC/USDT', 'buy', 1, 'old-quote-intent')
     result = paper.get_account(caller, 'a')
     assert result['cash'] == 1000 and result['spot'] == [] and result['account_epoch'] == 1
@@ -243,12 +246,12 @@ def test_complete_lifecycle_from_borrowing_to_new_cycle_rankings(ledger, monkeyp
     clock[0] += 86400
     lifecycle.maintenance_finances()
     assert paper.get_account(caller, 'a')['cash'] == -7
-    ticker.update(price=300, ask=300, bid=300)
-    paper.reconcile()
-    assert paper_orders.get_orders(caller, 'a')['orders'][0]['state'] == 'open'
-    frozen = paper_batch.execute(caller, 'a', {'contract_version': 3, 'actions': [
-        {'action': 'cancel', 'order_id': old['order']['order_id'], 'reason': 'blocked while bankrupt'}]}, 'flow-frozen-batch')
-    assert frozen['results'][0]['status'] == 'failed'
+    assert paper.get_account(caller,'a')['account_status']=='restricted'
+    cancelled = paper_batch.execute(caller, 'a', {'contract_version': 3, 'actions': [
+        {'action': 'cancel', 'order_id': old['order']['order_id'], 'reason': 'release'}]}, 'flow-cancel-batch')
+    assert cancelled['results'][0]['status'] == 'completed'
+    ticker.update(price=80,ask=80,bid=80)
+    paper.trade(caller,'a','spot','BTC/USDT','sell',10,'flow-sell-loss')
     lifecycle.transfer(caller, bot, 'a', 100, 'flow-bot-to-a')
     assert paper.get_account(caller, 'a')['account_status'] == 'bankrupt'
     lifecycle.reset(caller, 'a', 'flow-user-says-xiahai')
@@ -290,7 +293,7 @@ def test_context_exposes_real_bankruptcy_policy_and_current_cycle(ledger):
     result = context(caller, 'a')
     assert result['account_capabilities']['account_status'] == 'bankrupt'
     assert result['account_capabilities']['account_epoch'] == 0
-    assert result['allowed_actions'] == []
+    assert result['allowed_actions'] == ['cancel']
     assert result['account_rules']['bankrupt_can_receive']
     assert not result['account_rules']['bankrupt_can_send']
 

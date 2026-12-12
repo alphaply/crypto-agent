@@ -470,8 +470,21 @@ def _calculate_dca_symbol_stats(config_id, cfg, symbol, force_sync=False):
         snapshot_writer=save_dca_daily_snapshot,
         cache=DCA_STATS_CACHE, cache_ttl=DCA_STATS_CACHE_TTL,
     )
-    return calculate_spot_symbol_statistics(config_id, cfg, symbol, force_sync,
-                                           dependencies=dependencies)
+    result = calculate_spot_symbol_statistics(config_id, cfg, symbol, force_sync, dependencies=dependencies)
+    from .dashboard_observations import observe, finite
+    if result and result.get('last_sync'):
+        try:
+            stamp = TZ_CN.localize(datetime.strptime(result['last_sync'],'%Y-%m-%d %H:%M:%S')).timestamp()
+        except (TypeError,ValueError):
+            logger.warning('Invalid DCA observation time for %s', config_id)
+            return result
+        qty = finite(result.get('total_qty'))
+        rows = None
+        if qty is not None and qty >= 0 and result.get('sync_status') == 'synced':
+            rows = [dict(side='SPOT',amount=qty,entry_price=result.get('avg_cost'),
+                    mark_price=result.get('current_price'),unrealized_pnl=result.get('unrealized_pnl'))] if qty else []
+        observe(cfg,symbol,rows,stamp)
+    return result
 
 
 def get_dashboard_data(symbol, page=1, per_page=10, *, config_id=None):

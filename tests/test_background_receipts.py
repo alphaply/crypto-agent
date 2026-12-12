@@ -119,3 +119,24 @@ def test_slow_first_receipt_does_not_exhaust_later_receipts(ledger, monkeypatch)
     result = reconcile(limit=2)
     assert result['processed'] == 2 and result['skipped'] == []
     assert observed == ['first-slow', 'second-ready']
+
+
+def test_low_id_retry_and_stale_acknowledgement(ledger, monkeypatch):
+    from backend.utils import background_receipts as background
+    assert background._pending({'results': [{'status': 'started', 'result': {'status': 'completed'}}]})
+    assert background._pending({'result': {'results': [{'cleanup': {'status': 'unknown'}}]}})
+    assert background._pending({'result': {'query': {'status': 'partial'}}})
+    assert not background._pending({'results': [{'status': 'completed'}]})
+    run_once('cfg', 'ETH/USDT', 'low-retry', {'contract_version': 3},
+             lambda: {'operation_id': 'low-retry', 'status': 'unknown'})
+    with database.get_db_conn() as conn:
+        old = dict(conn.execute("SELECT *,owner_id AS config_id FROM background_receipt_work WHERE source='trade'").fetchone())
+        conn.execute("UPDATE trade_action_runs SET status='pending' WHERE operation_id='low-retry'")
+        conn.commit()
+    background._finish(old)
+    observed = Mock()
+    monkeypatch.setattr(background, '_observe', observed)
+    background.reconcile(after_cursor=old['scan_id'] + 100)
+    observed.assert_called_once()
+    background.reconcile()
+    observed.assert_called_once()

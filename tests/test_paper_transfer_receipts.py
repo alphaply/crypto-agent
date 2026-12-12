@@ -136,7 +136,7 @@ def test_transfer_waiting_for_sender_lock_cannot_spend_reset_cycle_money(ledger,
         return original_lock(conn, *scope)
 
     monkeypatch.setattr(lifecycle, 'lock_scope', reset_before_account_lock)
-    with pytest.raises(ValueError, match='cycle changed'):
+    with pytest.raises(ValueError, match='账户周期已变化'):
         lifecycle.transfer(caller, 'a', 'b', 100, 'transfer-old-cycle-intent')
     assert reset == [True]
     sender = paper.get_account(caller, 'a')

@@ -312,7 +312,8 @@ def _fetch_real_position_data(mt, symbol, cfg):
             logger.warning(f"Failed to load active protection plans for {config_id}: {exc}")
 
     try:
-        all_positions = mt.exchange.fetch_positions([symbol])
+        from .dashboard_observations import fetch_positions
+        all_positions = fetch_positions(mt.exchange,symbol,cfg)
         for position in all_positions:
             contracts = float(position.get("contracts", 0))
             if contracts <= 0:
@@ -694,27 +695,7 @@ def get_equity_compare_payload(symbol: str | None = None, config_ids: str = ""):
     if config_ids:
         wanted = {item.strip() for item in config_ids.split(",") if item.strip()}
         configs = [cfg for cfg in configs if cfg.get("config_id") in wanted]
-    import hashlib
-    grouped_configs = []
-    real_groups = {}
-    for cfg in configs:
-        if not symbol and str(cfg.get('mode') or '').upper() == 'REAL':
-            exchange = cfg.get('exchange') or 'binance'
-            key = cfg.get('api_key') or cfg.get('binance_api_key') or cfg.get('okx_api_key')
-            try:
-                exchange, key, _, _ = global_config.get_exchange_credentials(config_id=cfg['config_id'])
-            except (AttributeError, KeyError):
-                pass
-            identity = hashlib.sha256(f"{exchange}:{cfg.get('market_type') or 'swap'}:{key or cfg['config_id']}".encode()).hexdigest()
-            if identity in real_groups:
-                real_groups[identity]['_config_ids'].append(cfg['config_id'])
-                continue
-            item = {**cfg, '_config_ids': [cfg['config_id']], '_account_scope': identity}
-            real_groups[identity] = item
-        else:
-            item = {**cfg, '_config_ids': [cfg['config_id']]}
-        grouped_configs.append(item)
-
+    grouped_configs = group_equity_configs(configs, symbol, global_config)
     with storage.get_connection() as conn:
 
         cursor = conn.cursor()
@@ -1146,7 +1127,8 @@ def get_kline_payload(config_id: str, timeframe: str = "1h", symbol: str | None 
             except Exception:
                 pass
         try:
-            all_positions = mt.exchange.fetch_positions([symbol])
+            from .dashboard_observations import fetch_positions
+            all_positions = fetch_positions(mt.exchange,symbol,cfg)
             for current in all_positions:
                 if float(current.get("contracts", 0)) > 0:
                     pos_side = str(current.get("side", "")).upper()
@@ -1432,3 +1414,28 @@ def update_position_protection_payload(
     else:
         raise ValueError(f"Mode {mode} does not support position protection adjustment")
 
+
+
+def group_equity_configs(configs,symbol,config_source):
+    import hashlib
+    grouped_configs = []
+    real_groups = {}
+    for cfg in configs:
+        if not symbol and str(cfg.get('mode') or '').upper() == 'REAL':
+            exchange = cfg.get('exchange') or 'binance'
+            key = cfg.get('api_key') or cfg.get('binance_api_key') or cfg.get('okx_api_key')
+            try:
+                exchange, key, _, _ = config_source.get_exchange_credentials(config_id=cfg['config_id'])
+            except (AttributeError, KeyError):
+                pass
+            identity = hashlib.sha256(f"{exchange}:{cfg.get('market_type') or 'swap'}:{key or cfg['config_id']}".encode()).hexdigest()
+            if identity in real_groups:
+                real_groups[identity]['_config_ids'].append(cfg['config_id'])
+                continue
+            item = {**cfg, '_config_ids': [cfg['config_id']], '_account_scope': identity}
+            real_groups[identity] = item
+        else:
+            item = {**cfg, '_config_ids': [cfg['config_id']]}
+        grouped_configs.append(item)
+
+    return grouped_configs

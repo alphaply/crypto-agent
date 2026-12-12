@@ -145,6 +145,10 @@ class PositionProtection:
             from backend.database.execution_events import record_plan_execution_events
             record_plan_execution_events(conn, self.config_id, plan)
             conn.commit()
+            if not previous or previous.get('state') == 'DONE' and plan.get('state') != 'DONE':
+                from backend.utils.protection_scan import plan_wakeup, monitor_wakeup
+                plan_wakeup.set()
+                monitor_wakeup.set()
         from backend.utils.execution_ledger import register_order
         common_history = {
             'side': plan['side'],

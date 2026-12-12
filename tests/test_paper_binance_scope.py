@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from backend.mcp import paper, paper_market, paper_orders, paper_policy, paper_storage, store, transfer
 from test_mcp_paper import create, ledger as original_ledger
+from backend.mcp import paper_upgrade
 
 
 @pytest.fixture
@@ -220,6 +221,7 @@ def test_origin_evidence_progress_is_durable_and_never_adopts_later_fills(ledger
     create(caller)
     before, _ = seed_legacy(caller, exchange='binance')
     monkeypatch.setenv('PAPER_SCAN_BATCH_SIZE', '1')
+    assert paper_upgrade.drain()==0
     with store.connection() as conn:
         paper.upgrade_account(conn, copy.deepcopy(before))
         conn.commit()
@@ -392,10 +394,13 @@ def test_large_pure_binance_history_eventually_finishes_performance_scan(ledger,
             paper._event(conn, account, 'buy', {'fill': {'exchange': 'binance', 'symbol': 'BTC/USDT', 'amount': 1}}, f'old-event-{index}')
         conn.commit()
     monkeypatch.setenv('PAPER_SCAN_BATCH_SIZE', '2')
-    first = paper.get_account(caller, '123456')
-    assert first['performance_pnl'] is None
-    for _ in range(4):
-        view = paper.get_account(caller, '123456')
+    assert paper.get_account(caller,'123456')['performance_pnl']==0
+    with store.connection() as conn:
+        conn.execute("INSERT INTO paper_account_work(namespace,user_id,kind) VALUES('qqbot','123456','performance')")
+        conn.commit()
+    assert paper.get_account(caller,'123456')['performance_pnl'] is None
+    assert paper_upgrade.drain()==0
+    view = paper.get_account(caller,'123456')
     assert view['performance_pnl'] == 0 and view['completeness']['valuation'] == 'complete'
 
 
@@ -431,6 +436,7 @@ def test_legacy_source_uses_original_cycle_evidence_instead_of_backfilled_field(
         conn.execute('UPDATE paper_operations SET result=%s WHERE operation_id=%s', (json.dumps(receipt), 'original-cycle-evidence'))
         conn.execute('UPDATE paper_accounts SET payload=%s', (json.dumps(account),))
         conn.commit()
+    assert paper_upgrade.drain()==0
     view = paper.get_account(caller, '123456')
     assert bool(view['spot']) == (classification == 'binance')
     if classification != 'binance':

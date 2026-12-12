@@ -162,7 +162,7 @@ def _register(server, function, *, scope='read'):
             from backend.agent.unified_trading import compact_trade_receipt
             from mcp.types import CallToolResult, TextContent
             structured = compact_trade_receipt(result)
-            if function.__name__ == 'configure_paper_account':
+            if function.__name__ == 'configure_paper_account' and not result.get('error_code'):
                 from .formatters import render_read_tool_result
                 return CallToolResult(
                     content=[TextContent(type='text', text=render_read_tool_result('configure_paper_account', result))],

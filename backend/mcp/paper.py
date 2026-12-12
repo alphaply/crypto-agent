@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import store
 from .resilience import run
+from .paper_lifecycle import capture_epoch
 
 logger = logging.getLogger('PaperTrading')
 Money = Decimal
@@ -120,6 +121,8 @@ def _get(conn, namespace, user_id):
     account = one(conn, 'paper_accounts', 'payload', 'namespace=%s AND user_id=%s', (namespace, user_id), identity='paper account')
     if account is None:
         raise ValueError('Paper account does not exist; call create_paper_account first')
+    if account.get('lifecycle_version') != 2:
+        account['_legacy'] = True
     return upgrade_account(conn, account)
 
 
@@ -130,77 +133,39 @@ def _save(conn, account):
                  (account['namespace'], account['user_id'], encoded))
     from .paper_statistics import sync_account
     sync_account(conn, account)
+    from .paper_work import sync
+    sync(conn, account)
     from .paper_competition import clear_leaderboard_cache
     clear_leaderboard_cache()
 
 
 def upgrade_account(conn, account):
-    from .paper_lifecycle import initialize, recover_bankruptcy
-    repair_locked = False
-    if account.get('account_status') == 'bankrupt':
-        from backend.storage import try_lock_scope
-        from .paper_storage import one
-        # Readers and multi-account scans may hold stale snapshots. Do not wait
-        # out of account order or overwrite a concurrent transfer/settlement.
-        repair_locked = try_lock_scope(conn, 'paper-account', account['namespace'], account['user_id'])
-        if repair_locked:
-            current = one(conn, 'paper_accounts', 'payload', 'namespace=%s AND user_id=%s',
-                          (account['namespace'], account['user_id']), identity='bankruptcy repair account')
-            if current is not None:
-                account.clear()
-                account.update(current)
+    from .paper_lifecycle import initialize
+    if 'updated_at' in account and account.get('lifecycle_version') != 2:
+        account['_legacy'] = True
     initialize(account, conn)
-    if 'initial_capital' not in account:
-        from .paper_storage import one, payload_page, history_limit
-        row = conn.execute('SELECT operation_id FROM paper_operations WHERE namespace=%s AND user_id=%s ORDER BY storage_id LIMIT 1',
-                           (account['namespace'], account['user_id'])).fetchone()
-        original = one(conn, 'paper_operations', 'result', 'namespace=%s AND user_id=%s AND operation_id=%s',
-                       (account['namespace'], account['user_id'], row[0]), identity='initial capital evidence') if row else None
-        account['initial_capital'] = (original or {}).get('account', {}).get('cash')
-        # Historical admin adjustments are funding, not trading performance.
-        capital = Money(str(account['initial_capital'])) if account['initial_capital'] is not None else None
-        old_cash, old_debt = account['initial_capital'], 0
-        events, progress = payload_page(conn, 'paper_events', 'namespace=%s AND user_id=%s',
-                                        (account['namespace'], account['user_id']), count=history_limit())
-        for event in events:
-            data = event['payload']
-            if event['kind'] == 'admin_adjustment' and capital is not None and old_cash is not None:
-                capital += Money(str(data.get('cash', old_cash))) - Money(str(old_cash))
-                capital -= Money(str(data.get('debt', old_debt))) - Money(str(old_debt))
-            # New events contain cash/debt after each mutation for future audits.
-            old_cash, old_debt = data.get('cash_after', data.get('cash', old_cash)), data.get('debt_after', data.get('debt', old_debt))
-            if event['operation_id']:
-                receipt = one(conn, 'paper_operations', 'result', 'namespace=%s AND user_id=%s AND operation_id=%s',
-                              (account['namespace'], account['user_id'], event['operation_id']), identity='capital receipt')
-                if receipt:
-                    recorded = receipt.get('account', {})
-                    old_cash, old_debt = recorded.get('cash', old_cash), recorded.get('debt', old_debt)
-        account['competition_capital'] = money(capital) if capital is not None and progress['status'] == 'complete' else None
+    account.setdefault('initial_capital', None)
     account.setdefault('competition_capital', account['initial_capital'])
     account.setdefault('account_type', 'bot' if account['user_id'].startswith('bot:') else 'user')
     account.setdefault('leaderboard_visible', True)
     account.setdefault('notifications_enabled', True)
     account.setdefault('reserved_cash', 0)
-    # Source proof is additive and separate from legacy fields, which may have
-    # been filled by a previous upgrade. Never infer a venue or cycle here.
-    from .paper_policy import account_facts, persist_origin
-    facts = account_facts(account, conn)
-    account['_venue_origins'] = {kind + ':' + key: fact for (kind, key), fact in facts.items()}
-    for (kind, key), fact in facts.items():
-        persist_origin(conn, account, kind, key, account[kind][key], fact)
-    if repair_locked:
-        recover_bankruptcy(conn, account)
+    from .paper_policy import load_origins
+    load_origins(conn, account)
     return account
 
 
 def _event(conn, account, kind, details, operation_id=None):
     timestamp = time.time()
-    payload = {'account_epoch': account.get('account_epoch'), **details, 'cash_after': account['cash'], 'debt_after': account['debt']}
+    payload = {'account_epoch': account.get('account_epoch'), **details, 'interest_due_after': account.get('interest_due', 0), 'cash_after': account['cash'], 'debt_after': account['debt']}
     row = conn.execute('INSERT INTO paper_events(namespace,user_id,timestamp,kind,operation_id,payload) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',
                        (account['namespace'], account['user_id'], timestamp, kind, operation_id, json.dumps(payload, allow_nan=False))).fetchone()
     from .paper_statistics import on_event
-    on_event(conn, account, dict(id=row[0], namespace=account['namespace'], user_id=account['user_id'],
-                                timestamp=timestamp, kind=kind, operation_id=operation_id, payload=payload))
+    event = dict(id=row[0], namespace=account['namespace'], user_id=account['user_id'],
+                                timestamp=timestamp, kind=kind, operation_id=operation_id, payload=payload)
+    on_event(conn, account, event)
+    from .paper_policy import project_event
+    project_event(conn, account, event)
 
 
 def _receipt(conn, namespace, user_id, operation_id, request):
@@ -243,23 +208,47 @@ def _write(caller, user_id, operation_id, request, change):
             return previous
         account = _get(conn, namespace, user_id)
         from .paper_orders import refresh_reservations
+        from .paper_lifecycle import settle, refresh_status, authorize_action, assert_epoch, fields
+        from copy import deepcopy
+        assert_epoch(account)
+        before = deepcopy(account)
         refresh_reservations(conn, account)
-        from .paper_lifecycle import settle, refresh_status, assert_active
         settle(conn, account)
-        refresh_status(conn, account)
-        if request['action'] != 'reset':
-            if account['account_status'] == 'bankrupt':
-                _save(conn, account)
-                conn.commit()
-            assert_active(account)
-        details = change(account, conn)
-        refresh_status(conn, account)
-        refresh_reservations(conn, account)
-        _save(conn, account)
+        refresh_status(conn, account, operation_id)
+        settled = account
+        account = deepcopy(settled)
+        conn.execute('SAVEPOINT paper_business')
+        action = request['action']
+        try:
+            if action not in ('edit_order', 'place_order'):
+                authorize_action(account, action, conn)
+            details = change(account, conn)
+            if action in ('close_long', 'close_short'):
+                _event(conn, account, action, details, operation_id)
+                quote = account.pop('_close_quote')
+                _mark(account, {('swap', request['symbol']): quote}, conn, settings(conn))
+                from .paper_orders import cleanup_orders
+                cleanup_orders(conn, account)
+            refresh_reservations(conn, account)
+            refresh_status(conn, account, operation_id)
+        except ValueError:
+            conn.execute('ROLLBACK TO paper_business')
+            if before != settled:
+                _save(conn, settled)
+            conn.commit()
+            raise
+        if before != account:
+            _save(conn, account)
+        elif action in ('place_order','edit_order','cancel_order','set_protection'):
+            from .paper_work import sync
+            sync(conn,account)
+        if action not in ('close_long', 'close_short'):
+            _event(conn, account, action, details, operation_id)
         accepted_orders = ([details['order']] if details.get('order') else details.get('orders', []))
         accepted = request['action'] in {'place_order', 'set_protection'} and any(order.get('state') == 'open' for order in accepted_orders)
         result = {'status': 'submitted' if accepted else 'completed', 'paper': True, 'operation_id': operation_id,
-                  'account': snapshot(account, project=False, conn=conn), **details}
+                  'account': snapshot(account, conn=conn), **details}
+        result.update(fields(result['account']))
         entry_actions = {'buy', 'open_long', 'open_short'}
         if (request['action'] in entry_actions | {'set_leverage', 'add_margin', 'reduce_margin'}
                 or request['action'] in {'place_order', 'edit_order'}
@@ -274,7 +263,6 @@ def _write(caller, user_id, operation_id, request, change):
                      (namespace, user_id, operation_id, fingerprint, caller['id'], encoded))
         from .paper_storage import receipt_revision
         receipt_revision(conn, namespace, user_id, operation_id, encoded)
-        _event(conn, account, request['action'], details, operation_id)
         # A batch child and its parent progress share this account commit.
         from .paper_batch import record_child_commit
         record_child_commit(conn, result)
@@ -308,9 +296,18 @@ def create_account(caller, user_id: str, operation_id: str, name: str = '') -> d
             'account_type': 'bot' if user_id.startswith('bot:') else 'user',
             'leaderboard_visible': True, 'notifications_enabled': True, 'reserved_cash': 0,
         }
+        if existing and existing.get('lifecycle_version') != 2:
+            raise ValueError('Paper account upgrade pending')
+        from copy import deepcopy
+        original = deepcopy(existing)
         upgrade_account(conn, account)
-        _save(conn, account)
-        result = {'status': 'completed', 'paper': True, 'created': existing is None, 'operation_id': operation_id, 'account': snapshot(account, project=False, conn=conn)}
+        from .paper_lifecycle import settle, refresh_status, fields
+        settle(conn, account)
+        refresh_status(conn, account, operation_id)
+        if original is None or any(original.get(k) != v for k,v in account.items() if not k.startswith('_')):
+            _save(conn, account)
+        result = {'status': 'completed', 'paper': True, 'created': existing is None, 'operation_id': operation_id, 'account': snapshot(account, conn=conn)}
+        result.update(fields(result['account']))
         conn.execute('INSERT INTO paper_operations(namespace,user_id,operation_id,fingerprint,principal,result) VALUES(%s,%s,%s,%s,%s,%s)',
                      (namespace, user_id, operation_id, fingerprint, caller['id'], json.dumps(result, allow_nan=False)))
         _event(conn, account, 'create', {'created': existing is None}, operation_id)
@@ -347,7 +344,8 @@ def snapshot(account: dict, *, project=True, conn=None) -> dict:
             'return_pct': ret_pct,
             'valuation_status': 'last_observed' if all(observed) else 'entry_prices',
             'oldest_mark_at': min(observed) if observed and all(observed) else None}
-    from .paper_lifecycle import interest_reserve
+    from .paper_lifecycle import interest_reserve, projection
+    result.update(projection(account))
     result['interest_reserve'] = interest_reserve(account, conn)
     if not project:
         return result
@@ -357,6 +355,10 @@ def snapshot(account: dict, *, project=True, conn=None) -> dict:
     unresolved = dict(spot=0, positions=0, orders=0)
     retained_margin, retained_cash = ZERO, ZERO
     reasons = set()
+    if observed and not all(observed):
+        reasons.add('missing_price_observation')
+    if account.get('_legacy'):
+        reasons.add('paper_upgrade_pending')
     if account.get('competition_capital') is None:
         reasons.add('paper_capital_unverified')
     for (kind, key), fact in facts.items():
@@ -386,6 +388,7 @@ def snapshot(account: dict, *, project=True, conn=None) -> dict:
     result['completeness'] = {'ledger': 'complete', 'valuation': 'incomplete' if reasons else 'complete',
                               'reason_codes': sorted(reasons)}
     if reasons:
+        result.update(projection(account, known=False))
         result.update(equity=None, net_equity=None, unrealized_pnl=None, performance_pnl=None, return_pct=None, valuation_status='incomplete')
     return result
 
@@ -395,7 +398,6 @@ def get_account(caller, user_id):
     identity(user_id)
     with store.connection() as conn:
         result = snapshot(_get(conn, namespace, user_id), conn=conn)
-        conn.commit()  # Only additive policy/evidence projections were written.
         return result
 
 
@@ -455,6 +457,13 @@ def operation(caller, user_id, operation_id):
     return result
 
 
+def start_principal(conn, account):
+    if not account['debt'] and not Decimal(account['interest_accrued']):
+        lock_scope(conn, 'paper-bank-policy')
+        account.update(interest_cursor=time.time(), interest_rate_at_cursor=str(settings(conn)['daily_interest_rate']))
+
+
+@capture_epoch
 def bank(caller, user_id, action, amount, operation_id):
     amount = number(amount, positive=True)
     if amount != amount.quantize(Money('.00000001')):
@@ -474,6 +483,7 @@ def bank(caller, user_id, action, amount, operation_id):
                 raise ValueError('Cannot borrow additional funds when net equity is non-positive')
             if debt + amount > number(settings(conn)['loan_limit']):
                 raise ValueError('Paper bank loan limit exceeded; an administrator can adjust it')
+            start_principal(conn, account)
             cash, debt = cash + amount, debt + amount
         else:
             if amount > cash - number(account.get('reserved_cash', 0)) or amount > debt:
@@ -505,9 +515,14 @@ def market(symbol: str, market_type='swap', timeframe='1h', limit=120, *, candle
     return quote(symbol, market_type, timeframe, limit, candles=candles, exchange_name=venue(exchange_name), include=include)
 
 
+def isolated_payout(equity, fee):
+    charged = min(fee, max(equity, ZERO))
+    return charged, max(equity - charged, ZERO)
+
+
 def _mark(account, quotes, conn, cfg):
     from .paper_policy import visible
-    frozen = account.get('account_status') == 'bankrupt'
+    from .paper_lifecycle import apply_cash_flow
     for symbol, holding in account['spot'].items():
         if not visible(holding, account=account, kind='spot', key=symbol, conn=conn):
             continue
@@ -515,7 +530,8 @@ def _mark(account, quotes, conn, cfg):
         if quote and holding.get('exchange') and quote.get('exchange') != holding['exchange']:
             continue
         if quote:
-            holding.update(mark_price=quote['price'], marked_at=quote['observed_at'])
+            if holding.get('mark_price') != quote['price'] or not holding.get('marked_at'):
+                holding.update(mark_price=quote['price'], marked_at=quote['observed_at'])
     for key, p in list(account['positions'].items()):
         if not visible(p, account=account, kind='positions', key=key, conn=conn):
             continue
@@ -529,12 +545,17 @@ def _mark(account, quotes, conn, cfg):
         pnl = (mark - number(p['entry_price'])) * amount * (1 if p['side'] == 'LONG' else -1)
         equity = number(p['margin']) + pnl
         maintenance = mark * amount * number(cfg['maintenance_margin_rate'])
-        p.update(mark_price=money(mark), marked_at=quote['observed_at'])
-        if equity <= maintenance and not frozen:
+        if p.get('mark_price') != money(mark) or not p.get('marked_at'):
+            p.update(mark_price=money(mark), marked_at=quote['observed_at'])
+        if equity <= maintenance:
+            from .paper_lifecycle import settle
+            from .paper_orders import PaperQuoteExpired
+            settle(conn, account)
+            if time.time() - quote['observed_at'] > 15:
+                raise PaperQuoteExpired('Paper execution quote expired')
             # Isolated liquidation caps loss at posted margin; loans remain outstanding.
-            fee = min(max(equity, ZERO), mark * amount * number(cfg['fee_rate']))
-            payout = max(equity - fee, ZERO)
-            account['cash'] = money(signed_cash(account['cash']) + payout)
+            fee, payout = isolated_payout(equity, mark * amount * number(cfg['fee_rate']))
+            apply_cash_flow(account, payout)
             account['fees'] = money(number(account['fees']) + fee)
             realized = payout - number(p['margin'])
             account['realized_pnl'] = money(Money(str(account['realized_pnl'])) + realized)
@@ -552,10 +573,15 @@ def _fill(account, conn, quote, cfg, market_type, canonical, action, amount, lev
     if time.time() - quote['observed_at'] > 15:
         from .paper_orders import PaperQuoteExpired
         raise PaperQuoteExpired('Paper execution quote expired; no fill recorded')
-    _mark(account, {(market_type, canonical): quote}, conn, cfg)
-    from .paper_lifecycle import refresh_status, assert_active
+    from .paper_lifecycle import refresh_status, authorize_action, apply_cash_flow
+    if (quote['symbol'], quote['market_type']) != (canonical, market_type):
+        raise ValueError('Paper quote instrument mismatch')
+    if action in {'close_long', 'close_short'}:
+        account['_close_quote'] = quote
+    else:
+        _mark(account, {(market_type, canonical): quote}, conn, cfg)
     refresh_status(conn, account)
-    assert_active(account)
+    authorize_action(account, action, conn)
     buy = action in {'buy', 'open_long', 'close_short'}
     price = number(quote['ask'] if buy else quote['bid'], positive=True)
     notional = price * amount
@@ -629,16 +655,16 @@ def _fill(account, conn, quote, cfg, market_type, canonical, action, amount, lev
             old_amount = number(p['amount'])
             margin = number(p['margin']) * amount / old_amount
             pnl = (price - number(p['entry_price'])) * amount * (1 if side == 'LONG' else -1)
-            payout = max(margin + pnl - fee, ZERO)
+            fee, payout = isolated_payout(margin + pnl, fee)
             realized = payout - margin
-            fee = min(fee, max(margin + pnl, ZERO))
             cash += payout
             if amount == old_amount:
                 del account['positions'][key]
             else:
                 p.update(amount=float(old_amount - amount), margin=money(number(p['margin']) - margin),
                          added_margin=money(number(p.get('added_margin', 0)) * (old_amount - amount) / old_amount))
-    account.update(cash=money(cash), fees=money(number(account['fees']) + fee),
+    apply_cash_flow(account, cash - signed_cash(account['cash']))
+    account.update(fees=money(number(account['fees']) + fee),
                    realized_pnl=money(Money(str(account['realized_pnl'])) + realized))
     from .paper_orders import cleanup_orders
     cleanup_orders(conn, account)
@@ -713,6 +739,11 @@ def admin_update(namespace, user_id, payload: AccountUpdate):
         funding -= Money(str(updates.get('debt', account['debt']))) - Money(str(account['debt']))
         if account['competition_capital'] is not None:
             account['competition_capital'] = money(Money(str(account['competition_capital'])) + funding)
+        if updates.get('debt'):
+            start_principal(conn, account)
+        if 'cash' in updates:
+            from .paper_lifecycle import apply_cash_flow
+            apply_cash_flow(account, signed_cash(updates['cash']) - signed_cash(account['cash']))
         account.update(updates)
         refresh_status(conn, account)
         _save(conn, account)
@@ -724,154 +755,252 @@ def admin_update(namespace, user_id, payload: AccountUpdate):
         return result
 
 
-def maintenance_plan(*, max_items=None, max_accounts=None):
-    """Stable cursor includes position within a large account's instrument set."""
-    from .paper_storage import batch_size, decode, PaperPayloadLimit, read_blob
-    from .paper_policy import visible
-    from .paper_orders import rows
-    item_limit = min(batch_size(), max_items if max_items is not None else batch_size())
-    account_limit = min(batch_size(), max_accounts if max_accounts is not None else batch_size())
-    if type(item_limit) is not int or type(account_limit) is not int or min(item_limit, account_limit) < 1:
-        raise ValueError('Paper maintenance page limits must be positive integers')
-    if not settings()['enabled']:
-        return {'items': [], 'scan_complete': True, 'next_cursor': None}
+def _advance(cursor, failed=()):
+    # Failed instruments remain in the active index for the next sweep.
+    payload = json.dumps({'retry': failed} if failed else {})
     with store.connection() as conn:
-        saved = conn.execute("SELECT cursor,payload FROM paper_scan_progress WHERE worker='maintenance'").fetchone()
-        cursor, offset = (saved['cursor'], json.loads(saved['payload']).get('offset', 0)) if saved else (0, 0)
-        metadata = conn.execute('SELECT storage_id AS rowid,namespace,user_id FROM paper_accounts WHERE storage_id>=%s ORDER BY storage_id LIMIT %s',
-                                (cursor or 1, account_limit + 1)).fetchall()
-        plan, scanned, skipped = [], 0, []
-        for row in metadata[:account_limit]:
-            try:
-                account = upgrade_account(conn, decode(read_blob(conn, 'paper_accounts', 'payload', row['rowid'])))
-                targets = {('spot' if kind == 'spot' else 'swap', item.get('symbol', key), 'binance')
-                           for kind in ('spot', 'positions') for key, item in account[kind].items()
-                           if visible(item, account=account, kind=kind, key=key, conn=conn)}
-                targets |= {(order['market_type'], order['symbol'], 'binance') for order in rows(conn, account['namespace'], account['user_id'])
-                            if visible(order, account=account, conn=conn)}
-            except PaperPayloadLimit:
-                skipped.append(row['rowid'])
-                cursor, offset = row['rowid'] + 1, 0
-                scanned += 1
-                continue
-            targets = sorted(targets)
-            start = offset if row['rowid'] == cursor else 0
-            selected = targets[start:start + item_limit - len(plan)]
-            plan.extend({'namespace': row['namespace'], 'user_id': row['user_id'], 'market_type': item[0], 'symbol': item[1], 'exchange': 'binance'} for item in selected)
-            consumed = start + len(selected)
-            cursor, offset = (row['rowid'], consumed) if consumed < len(targets) else (row['rowid'] + 1, 0)
-            scanned += 1
-            if len(plan) >= item_limit:
-                break
-        last = conn.execute('SELECT COALESCE(MAX(storage_id),0) FROM paper_accounts').fetchone()[0]
-        complete = cursor > last or not metadata
-        next_cursor = None if complete else {'account_rowid': cursor, 'instrument_offset': offset}
-        conn.execute('INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES(%s,%s,%s) ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor,payload=excluded.payload',
-                     ('maintenance', 0 if complete else cursor, json.dumps({'offset': 0 if complete else offset})))
+        conn.execute(
+            """INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES('maintenance',%s,%s)
+                     ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor,payload=excluded.payload
+                     WHERE (paper_scan_progress.cursor,paper_scan_progress.payload)
+                     IS DISTINCT FROM (excluded.cursor,excluded.payload)""",
+            (cursor, payload),
+        )
         conn.commit()
-    return {'items': plan, 'scan_complete': complete, 'next_cursor': next_cursor, 'skipped_records': skipped,
-            'scanned_accounts': scanned, 'status': 'partial' if not complete or skipped else 'complete'}
+
+
+def maintenance_plan(*, max_items=None, max_accounts=None, advance=True):
+    from . import paper_work
+    from .paper_storage import batch_size
+
+    limit = batch_size() if max_items is None else min(max_items, batch_size())
+    if limit < 1 or max_accounts is not None and max_accounts < 1:
+        raise ValueError('Invalid page limit')
+    row = None
+    if settings()['enabled']:
+        for kind in ('upgrade', 'origin', 'instruments', 'performance'):
+            paper_work.process(kind)
+        with store.connection() as conn:
+            row = conn.execute("SELECT cursor FROM paper_scan_progress WHERE worker='maintenance'").fetchone()
+            records = conn.execute(
+                """SELECT namespace,user_id,market_type,symbol,storage_id FROM paper_active_instruments
+                                    WHERE storage_id>%s ORDER BY storage_id LIMIT %s""",
+                (row[0] if row else 0, limit + 1),
+            ).fetchall()
+    else:
+        records = []
+    items, users = [], set()
+    for ns, uid, kind, symbol, sid in records[:limit]:
+        if max_accounts and len(users) >= max_accounts and (ns, uid) not in users:
+            break
+        users.add((ns, uid))
+        items.append(
+            dict(namespace=ns, user_id=uid, market_type=kind, symbol=symbol, exchange='binance', storage_id=sid)
+        )
+    complete = len(records) == len(items)
+    cursor = None if complete else items[-1]['storage_id']
+    if (advance and items) or (not items and row and row[0]):
+        _advance(cursor or 0)
+    return dict(
+        items=items,
+        scan_complete=complete,
+        next_cursor=cursor,
+        previous_cursor=row[0] if row else 0,
+        scanned_accounts=len(users),
+        skipped_records=[],
+        status='complete' if complete else 'partial',
+    )
 
 
 def instruments():
     cfg = settings()
     if not cfg['enabled']:
         return []
-    return sorted({(item['market_type'], item['symbol'], item['exchange']) for item in maintenance_plan()['items']})
+    return sorted(
+        {(item['market_type'], item['symbol'], item['exchange']) for item in maintenance_plan()['items']}
+    )
+
+
+def _mark_user(namespace, user_id, quotes):
+    from copy import deepcopy
+    from .paper_orders import match, PaperQuoteExpired, triggered, rows, refresh_reservations
+    from .paper_lifecycle import settle, refresh_status, ACTIONS
+
+    with store.connection() as conn:
+        lock_scope(conn, 'paper-account', namespace, user_id)
+        account = _get(conn, namespace, user_id)
+        if account.get('_legacy'):
+            raise ValueError('Paper account upgrade pending')
+        before = deepcopy(account)
+        cfg = settings(conn)
+        if not cfg['enabled']:
+            return
+        if conn.execute(
+            '''SELECT 1 FROM paper_account_work WHERE namespace=%s AND user_id=%s
+                           AND kind='finance' AND due_at<=%s''',
+            (namespace, user_id, time.time()),
+        ).fetchone():
+            settle(conn, account)
+            refresh_status(conn, account)
+        orders = rows(conn, namespace, user_id)
+        for (kind, symbol), quote in quotes.items():
+            if (quote['exchange'], quote['market_type'], quote['symbol']) != ('binance', kind, symbol):
+                raise ValueError('Paper quote instrument mismatch')
+            if time.time() - quote['observed_at'] > 15:
+                raise PaperQuoteExpired('Paper execution quote expired')
+            eligible = any(
+                o['market_type'] == kind
+                and o['symbol'] == symbol
+                and o['action'] in ACTIONS[account['account_status']]
+                and triggered(o, quote)
+                for o in orders
+            )
+            if eligible:
+                settle(conn, account)
+            if time.time() - quote['observed_at'] > 15:
+                raise PaperQuoteExpired('Paper execution quote expired')
+            _mark(account, {(kind, symbol): quote}, conn, cfg)
+            refresh_status(conn, account)
+            if orders and (eligible or account['positions'] != before['positions']):
+                match(conn, account, kind, symbol, quote, cfg)
+                refresh_reservations(conn, account)
+                orders = rows(conn, namespace, user_id)
+        if before != account:
+            _save(conn, account)
+        elif conn.execute(
+            '''SELECT 1 FROM paper_account_work WHERE namespace=%s AND user_id=%s
+                             AND kind='instruments' ''',
+            (namespace, user_id),
+        ).fetchone():
+            from .paper_work import sync
+
+            sync(conn, account)
+        conn.commit()
 
 
 def reconcile_instrument(market_type, symbol, exchange_name=None, *, namespace=None, user_id=None, cursor=0):
     from backend.utils.deployment_mode import ensure_execution_enabled
+    from .paper_storage import batch_size
+    from .paper_orders import get_quote
+
     ensure_execution_enabled()
     if not settings()['enabled']:
         return
-    from .paper_orders import get_quote, match
-    from .paper_policy import venue
-    quote = get_quote(symbol, market_type, venue(exchange_name))
-    cfg = settings()
-    with store.connection() as conn:
-        # Lock each selected paper account before reloading its state.
-        from .paper_storage import payload_page
-        where, params = ('namespace=%s AND user_id=%s', (namespace, user_id)) if namespace is not None else ('1=1', ())
-        accounts, progress = payload_page(conn, 'paper_accounts', where, params, cursor=cursor)
-        for record in sorted(accounts, key=lambda item: (item['namespace'], item['user_id'])):
-            lock_scope(conn, 'paper-account', record['namespace'], record['user_id'])
-        for record in accounts:
-            if time.time() - quote['observed_at'] > 15:
-                from .paper_orders import PaperQuoteExpired
-                raise PaperQuoteExpired('Paper execution quote expired; wait for a fresh maintenance quote')
-            account = _get(conn, record['namespace'], record['user_id'])
-            from .paper_lifecycle import settle, refresh_status
-            settle(conn, account)
-            if time.time() - quote['observed_at'] > 15:
-                from .paper_orders import PaperQuoteExpired
-                raise PaperQuoteExpired('Paper execution quote expired; wait for a fresh maintenance quote')
-            _mark(account, {(market_type, symbol): quote}, conn, cfg)
-            refresh_status(conn, account)
-            match(conn, account, market_type, symbol, quote, cfg)
-            _save(conn, account)
-        conn.commit()
-    return progress
+    quote = get_quote(symbol, market_type, exchange_name)
+    if namespace is None:
+        with store.connection() as conn:
+            targets = conn.execute(
+                """SELECT namespace,user_id,storage_id FROM paper_active_instruments
+                WHERE market_type=%s AND symbol=%s AND storage_id>%s ORDER BY storage_id LIMIT %s""",
+                (market_type, symbol, cursor, batch_size() + 1),
+            ).fetchall()
+    else:
+        targets = [(namespace, user_id, cursor)]
+    for ns, uid, cursor in targets[: batch_size()]:
+        _mark_user(ns, uid, {(market_type, symbol): quote})
+    return dict(
+        has_more=len(targets) > batch_size(), next_cursor=cursor, scan_complete=len(targets) <= batch_size()
+    )
+
+
+def _page(stop=None):
+    from .paper_orders import get_quote
+    from .paper_storage import bounded
+    from backend.utils.deployment_mode import ensure_execution_enabled
+    from backend.utils.runtime_capacity import positive_setting
+
+    ensure_execution_enabled()
+    deadline = time.monotonic() + positive_setting('PAPER_MAINTENANCE_SECONDS', 30)
+    page = maintenance_plan(advance=False)
+    quotes, users = {}, {}
+    processed, failed = 0, []
+    attempted = set()
+
+    def interrupted():
+        # A page can outlast the deadline. Advance only a contiguous prefix,
+        # even when rows for one account were interleaved with later accounts.
+        cursor = None
+        for item in page['items']:
+            if item['storage_id'] not in attempted:
+                break
+            cursor = item['storage_id']
+        if cursor and not (stop and stop.is_set()):
+            _advance(cursor, [sid for sid in failed if sid <= cursor])
+        return dict(processed_instruments=processed, scanned_accounts=page['scanned_accounts'])
+
+    for item in page['items']:
+        user = item['namespace'], item['user_id']
+        users.setdefault(user, []).append(item)
+    for user, items in users.items():
+        subset = {}
+        for item in items:
+            if (stop and stop.is_set()) or time.monotonic() >= deadline:
+                return interrupted()
+            key = item['market_type'], item['symbol']
+            quote = quotes.get(key)
+            if key not in quotes or quote and time.time() - quote['observed_at'] > 15:
+                try:
+                    quotes[key] = get_quote(key[1], key[0], 'binance')
+                except Exception as exc:
+                    logger.warning('paper_quote_failed symbol=%s type=%s', key[1], type(exc).__name__)
+                    quotes[key] = None
+            if quotes[key]:
+                subset[key] = quotes[key]
+            else:
+                failed.append(item['storage_id'])
+                attempted.add(item['storage_id'])
+        if not subset:
+            continue
+        if (stop and stop.is_set()) or time.monotonic() >= deadline:
+            return interrupted()
+        try:
+            bounded(_mark_user)(*user, subset)
+            processed += len(subset)
+        except Exception as exc:
+            failed.extend(i['storage_id'] for i in items if (i['market_type'], i['symbol']) in subset)
+            logger.warning('paper_mark_failed type=%s', type(exc).__name__)
+        attempted.update(i['storage_id'] for i in items)
+    if page['items'] and (page['next_cursor'] or failed or page.get('previous_cursor')):
+        _advance(page['next_cursor'] or 0, failed)
+    return dict(processed_instruments=processed, scanned_accounts=page['scanned_accounts'])
 
 
 def reconcile():
-    """Synchronous maintenance entry point for isolated validation and operations."""
-    from .paper_storage import batch_size
     from .resilience import Budget, current_budget
-    token = current_budget.set(Budget(None, uuid.uuid4().hex, 'execute'))
     from .paper_lifecycle import maintenance_finances
-    maintenance_finances()
-    scanned, processed = 0, 0
+
+    token = current_budget.set(Budget(None, uuid.uuid4().hex, 'execute'))
     try:
-        while scanned < batch_size() and processed < batch_size():
-            plan = maintenance_plan(max_items=1, max_accounts=batch_size() - scanned)
-            scanned += plan.get('scanned_accounts', 0)
-            if not plan['items']:
-                break
-            item = plan['items'][0]
-            try:
-                reconcile_instrument(item['market_type'], item['symbol'], item['exchange'], namespace=item['namespace'], user_id=item['user_id'])
-            except Exception as exc:
-                logger.warning('paper_mark_failed market=%s symbol=%s type=%s', item['market_type'], item['symbol'], type(exc).__name__)
-            processed += 1
-            if plan['scan_complete']:
-                break
+        maintenance_finances()
+        return _page()
     finally:
         current_budget.reset(token)
 
 
 async def maintenance_round(stop: asyncio.Event):
-    """Every planned item advances durable progress; no unattempted page tail."""
-    from .paper_storage import recover_receipts, batch_size
+    from .paper_storage import recover_receipts
     from .paper_batch import recover_pending
-    await run('recovery', recover_receipts, label='paper_receipt_updates')
-    await run('recovery', recover_pending, label='paper_recovery')
     from .paper_lifecycle import maintenance_finances
-    await run('execute', maintenance_finances, label='paper_daily_interest')
-    scanned, processed = 0, 0
-    while not stop.is_set() and scanned < batch_size() and processed < batch_size():
-        plan = await run('read', partial(maintenance_plan, max_items=1, max_accounts=batch_size() - scanned),
-                         label='paper_instruments')
-        scanned += plan.get('scanned_accounts', 0)
-        if not plan['items']:
-            break
-        item = plan['items'][0]
-        try:
-            await run('execute', partial(reconcile_instrument, item['market_type'], item['symbol'], item['exchange'],
-                                         namespace=item['namespace'], user_id=item['user_id']),
-                      label='paper_maintenance')
-        except Exception as exc:
-            logger.warning('paper_mark_failed market=%s symbol=%s type=%s', item['market_type'], item['symbol'], type(exc).__name__)
-        processed += 1
-        if plan['scan_complete']:
-            break
-    # Statistics failures must never prevent settlement, recovery or matching.
     from .paper_statistics import maintain_statistics
-    try:
-        await run('read', maintain_statistics, label='paper_statistics')
-    except Exception as exc:
-        logger.warning('paper_statistics_failed type=%s', type(exc).__name__)
-    return {'processed_instruments': processed, 'scanned_accounts': scanned}
+
+    result = dict(processed_instruments=0, scanned_accounts=0)
+    for kind, task in [
+        ('recovery', recover_receipts),
+        ('recovery', recover_pending),
+        ('execute', maintenance_finances),
+        ('execute', _page),
+        ('read', maintain_statistics),
+    ]:
+        if stop.is_set():
+            break
+        try:
+            if task is _page:
+                result = await run(kind, partial(task, stop), label='paper_maintenance')
+            else:
+                await run(kind, task, label=task.__name__)
+        except Exception as exc:
+            logger.warning('paper_task_failed task=%s type=%s', task.__name__, type(exc).__name__)
+    return result
 
 
 async def maintenance(stop: asyncio.Event):
@@ -887,6 +1016,16 @@ async def maintenance(stop: asyncio.Event):
 
 
 from .paper_storage import bounded as _bounded
-for _name in ('_write', 'create_account', 'get_account', 'history_page', 'admin_accounts', 'admin_update', 'maintenance_plan', 'reconcile_instrument'):
+
+for _name in (
+    '_write',
+    'create_account',
+    'get_account',
+    'history_page',
+    'admin_accounts',
+    'admin_update',
+    'maintenance_plan',
+    'reconcile_instrument',
+):
     globals()[_name] = _bounded(globals()[_name])
 operation = _bounded(operation, critical=True)

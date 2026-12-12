@@ -132,7 +132,8 @@ def manage(caller: dict, user_id: str, position_id: str, operation_id: str,
         required = new_margin - old_margin
         if required > 0 and required > cash - reserved:
             raise ValueError('Insufficient unreserved cash for the position adjustment')
-        account['cash'] = paper.money(cash - required)
+        from .paper_lifecycle import apply_cash_flow
+        apply_cash_flow(account, -required)
         position.update(leverage=new_leverage, margin=paper.money(new_margin), added_margin=paper.money(added),
                         mark_price=paper.money(mark), marked_at=quote['observed_at'])
         presented = {**deepcopy(position), 'position_id': position_id, 'base_margin': paper.money(base_margin),

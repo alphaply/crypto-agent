@@ -704,6 +704,9 @@ class MarketTool:
             # 获取最近 1 分钟的 K线，用其 High/Low 进行检测
             ohlcv = self.exchange.fetch_ohlcv(self.symbol, '1m', limit=1)
             if ohlcv:
+                if len(ohlcv[0]) > 4:
+                    result['mark_price'] = float(ohlcv[0][4])
+                result['observed_at'] = time.time()
                 candle_ts_ms = int(ohlcv[0][0])
                 h = float(ohlcv[0][2])
                 l = float(ohlcv[0][3])
@@ -807,7 +810,8 @@ class MarketTool:
                              'scope': 'exchange_account'}
                         ] if total > 0 else []
                     else:
-                        all_positions = self.exchange.fetch_positions([symbol])
+                        from backend.app.services.dashboard_observations import fetch_positions
+                        all_positions = fetch_positions(self.exchange,symbol,getattr(self,'runtime_config',{}))
                         real_positions = [
                             {
                                 'symbol': p['symbol'],

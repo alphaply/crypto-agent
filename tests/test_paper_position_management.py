@@ -248,7 +248,7 @@ def test_disabled_and_bankrupt_accounts_cannot_adjust_positions(ledger, conditio
     else:
         paper.admin_update('qqbot', USER, paper.AccountUpdate(**({'enabled': False} if condition == 'disabled' else {'markets': ['spot']})))
     before = _raw()
-    with pytest.raises(ValueError, match='bankrupt|disabled'):
+    with pytest.raises(ValueError, match='已破产|disabled'):
         _manage(caller, original, 'add_margin', 'adjust-inactive', amount=1)
     after = _raw()
     for field in ('cash', 'debt', 'positions', 'fees', 'account_status', 'reserved_cash'):
@@ -323,11 +323,11 @@ def test_account_reset_during_quote_rejects_old_intent(ledger, monkeypatch):
     original = _open(caller)
     original_market = paper.market
     def reset_account(*args, **kwargs):
-        _change_raw(lambda account: account.update(account_status='bankrupt', bankruptcy_reason='insufficient_cash_for_interest'))
+        _change_raw(lambda account: account.update(positions={},cash=0))
         lifecycle.reset(caller, USER, 'quote-account-reset')
         return original_market(*args, **kwargs)
     monkeypatch.setattr(paper, 'market', reset_account)
-    with pytest.raises(ValueError, match='cycle changed'):
+    with pytest.raises(ValueError, match='账户周期已变化'):
         _manage(caller, original, 'add_margin', 'adjust-pre-reset', amount=20)
     current = paper.get_account(caller, USER)
     assert current['cash'] == 1000

@@ -50,6 +50,18 @@ def _usage_summary(payload: dict) -> dict:
 
 def build_public_dashboard_payload(symbol: str | None = None) -> dict:
     overview = build_dashboard_overview(symbol=symbol)
+    from .dashboard_read_model import load_agent_metrics
+    from backend import storage
+    summaries = overview.get('agent_summaries', [])
+    if summaries:
+        visible = {item['config_id'] for item in summaries}
+        configs = [cfg for cfg in global_config.get_all_symbol_configs() if cfg.get('config_id') in visible]
+        with storage.get_connection() as conn:
+            conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            metrics = load_agent_metrics(conn,configs,symbol,global_config)
+        for item in summaries:
+            item.update(metrics.get(item['config_id'],dict(latest_equity=None,return_pct=None,
+                        position_summary=dict(status='unknown',count=None,positions=[],observed_at=None,unrealized_pnl=None))))
     usage = get_token_stats_payload()
     compare_candidates = [
         {

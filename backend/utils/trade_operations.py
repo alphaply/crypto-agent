@@ -315,6 +315,9 @@ def tool_result_status(result) -> str:
                     'skipped' if statuses and all(status == 'skipped' for status in statuses) else 'completed')
     if isinstance(result, dict):
         status = str(result.get("status") or "").lower()
+        if result.get('submitted') is False and result.get('error_code') in {
+                'paper_account_restricted', 'paper_account_bankrupt', 'paper_reset_not_allowed', 'paper_epoch_changed'}:
+            return 'failed'
         if (result.get('receipt_version') == 1 or result.get('contract_version') == 2) and status in {
                 'failed', 'pending', 'unknown', 'submitted', 'completed', 'skipped', 'not_executed'}:
             return status

@@ -64,7 +64,7 @@ def test_negative_net_equity_with_open_positions_does_not_bankrupt_and_allows_tp
     assert acc['account_status'] == 'active'
 
 
-def test_auto_heal_recovers_bankrupt_account_with_open_positions(ledger):
+def test_explicit_upgrade_recovers_legacy_bankruptcy_with_open_positions(ledger):
     caller, ticker, _ = ledger
     create(caller, 'stuck-user')
     # Open a position
@@ -77,7 +77,12 @@ def test_auto_heal_recovers_bankrupt_account_with_open_positions(ledger):
         paper._save(conn, acc)
         conn.commit()
         
-    # When account is retrieved or upgraded, it should auto-heal to active
+    from backend.mcp.paper_upgrade import drain
+    with store.connection() as conn:
+        conn.execute("UPDATE paper_accounts SET payload=(payload::jsonb-'lifecycle_version')::text WHERE user_id='stuck-user'")
+        conn.commit()
+    assert paper.get_account(caller, 'stuck-user')['account_status'] == 'bankrupt'
+    assert drain() == 0
     healed = paper.get_account(caller, 'stuck-user')
     assert healed['account_status'] == 'active'
     assert len(healed['positions']) == 1

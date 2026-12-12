@@ -60,6 +60,7 @@ def sync_account(conn, account: dict) -> None:
                    reason_codes=sorted(reasons),
                    ledger_fees=account.get('fees'), ledger_realized=account.get('realized_pnl'),
                    ledger_interest=account.get('interest_paid'),
+                   account_status=account['account_status'], interest_due=account['interest_due'], projection_version=2,
                    enabled=account['enabled'], bankrupt=account.get('account_status') == 'bankrupt')
     revision = conn.execute("SELECT revision FROM paper_raw_versions WHERE namespace=%s AND user_id=%s AND kind='account' AND record_id=%s",
                             (account['namespace'], account['user_id'], account['user_id'])).fetchone()
@@ -190,7 +191,10 @@ def project_event(conn, event: dict, cursor_epoch: int | None) -> int | None:
 def on_event(conn, account, event):
     ns, user = account['namespace'], account['user_id']
     state = conn.execute('SELECT complete,cursor_epoch FROM paper_statistics_accounts WHERE namespace=%s AND user_id=%s', (ns, user)).fetchone()
-    if state and state['complete']:
+    if state and state['complete'] and not conn.execute(
+            'SELECT 1 FROM paper_events e JOIN paper_statistics_accounts s USING(namespace,user_id) '
+            'WHERE e.namespace=%s AND e.user_id=%s AND e.id>s.cursor AND e.id<%s LIMIT 1', (ns,user,event['id'])).fetchone():
+        conn.execute("DELETE FROM paper_account_work WHERE namespace=%s AND user_id=%s AND kind='statistics' AND revision=1", (ns,user))
         epoch = project_event(conn, event, state['cursor_epoch'])
         conn.execute('UPDATE paper_statistics_accounts SET cursor=%s,cursor_epoch=%s WHERE namespace=%s AND user_id=%s',
                      (event['id'], epoch, ns, user))
@@ -226,26 +230,11 @@ def rebuild_account(conn, account, limit=200):
 
 def maintain_statistics():
     """Fair, resumable background backfill; no request waits for whole history."""
-    from .paper import _get
-    started = time.monotonic()
+    from .paper_work import process
     with store.connection() as conn:
         if not try_lock_scope(conn, 'paper-statistics-maintenance'):
-            return
-        saved = conn.execute("SELECT cursor FROM paper_scan_progress WHERE worker='statistics:accounts'").fetchone()
-        cursor = saved[0] if saved else 0
-        rows = conn.execute('SELECT storage_id,namespace,user_id FROM paper_accounts WHERE storage_id>%s ORDER BY storage_id LIMIT 10', (cursor,)).fetchall()
-        for row in rows:
-            if time.monotonic() - started > 2:
-                break
-            if try_lock_scope(conn, 'paper-account', row['namespace'], row['user_id']):
-                account = _get(conn, row['namespace'], row['user_id'])
-                rebuild_account(conn, account)
-            cursor = row['storage_id']
-        if not rows:
-            cursor = 0
-        conn.execute("INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES('statistics:accounts',%s,'{}') "
-                     'ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor', (cursor,))
-        conn.commit()
+            return 0
+        return process('statistics', limit=10, seconds=2)
 
 
 def statistics(namespace=None, user_id=None, period: Period = 'current_cycle') -> dict:
@@ -265,7 +254,7 @@ def statistics(namespace=None, user_id=None, period: Period = 'current_cycle') -
         # All queries observe one committed ledger/projection snapshot.
         conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         coverage = record(conn.execute('''SELECT COUNT(*) AS accounts,
-            COUNT(*) FILTER(WHERE s.complete AND s.current_revision=COALESCE(v.revision,0)
+            COUNT(*) FILTER(WHERE s.complete AND s.current_data->>'projection_version'='2' AND s.current_revision=COALESCE(v.revision,0)
                 AND s.cursor=COALESCE((SELECT MAX(id) FROM paper_events e WHERE e.namespace=a.namespace AND e.user_id=a.user_id),0)) AS covered,
             MIN(s.source_updated_at) AS oldest_account_at
             FROM paper_accounts a LEFT JOIN paper_statistics_accounts s USING(namespace,user_id)
@@ -275,6 +264,9 @@ def statistics(namespace=None, user_id=None, period: Period = 'current_cycle') -
         columns = [f"SUM((current_data->>'{key}')::numeric) AS {key}, COUNT(*) FILTER(WHERE current_data->>'{key}' IS NULL) AS missing_{key}" for key in CURRENT_FIELDS]
         current = record(conn.execute('SELECT ' + ','.join(columns) + ",MIN((current_data->>'oldest_mark_at')::double precision) AS oldest_mark_at," 
             " COUNT(*) FILTER(WHERE (current_data->>'enabled')::boolean) AS enabled_accounts," 
+            " COUNT(*) FILTER(WHERE current_data->>'account_status'='active') AS active_accounts,"
+            " COUNT(*) FILTER(WHERE current_data->>'account_status'='restricted') AS restricted_accounts,"
+            " SUM((current_data->>'interest_due')::numeric) AS interest_due_total,"
             " COUNT(*) FILTER(WHERE (current_data->>'bankrupt')::boolean) AS bankrupt_accounts" + base, params).fetchone())
         conditions = [where, 'e.timestamp<=%s']
         history_params = [*params, end]
@@ -352,6 +344,9 @@ def statistics(namespace=None, user_id=None, period: Period = 'current_cycle') -
         else None
     )
     current_values.update(account_count=coverage['accounts'], enabled_accounts=current['enabled_accounts'] if ready else None,
+                          active_accounts=current['active_accounts'] if ready else None,
+                          restricted_accounts=current['restricted_accounts'] if ready else None,
+                          interest_due_total=_number(current['interest_due_total'] or ZERO) if ready else None,
                           bankrupt_accounts=current['bankrupt_accounts'] if ready else None,
                           oldest_mark_at=current['oldest_mark_at'], valuation_status='complete' if ready and current_values['net_equity'] is not None else 'incomplete')
     income_ok = ready and not history['income_missing'] and not unknown_epoch and not mismatched

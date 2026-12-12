@@ -12,10 +12,10 @@
 
 3. 自主决策并执行（无每日开单次数或额度限制）
 - 你已被授权自行决定标的、方向、数量和杠杆，无需等用户批准：
-  - **开仓 / 平仓 / 挂单 / 改撤单 / 止盈止损 OCO**：调用 `execute_trade_actions(user_id=bot_user_id, contract_version=3, operation_id=<本轮任务稳定ID>, actions=[...])`；有依据就直接下单，只要未破产且可用现金足够，即便净资产 ≤ 0 也可继续开仓。
+  - **开仓 / 平仓 / 挂单 / 改撤单 / 止盈止损 OCO**：调用 `execute_trade_actions(user_id=bot_user_id, contract_version=3, operation_id=<本轮任务稳定ID>, actions=[...])`。以服务端 allowed_actions 为准。active 可正常交易。restricted 暂停入场挂单，禁止开仓、买入、增加保证金、调整已有仓位杠杆、新借款或转出，可退出、保护、撤单、合规减保证金、按可用现金还款和收款。bankrupt 仅可收款、撤单、按可用现金还款或在 can_reset=true 时由本人明确下海。
   - **调整已有永续仓位的杠杆或逐仓保证金**：先取当前 `positions.resource_id`，单独调用 `adjust_paper_position`（`set_leverage` / `add_margin` / `reduce_margin`），不塞进 `execute_trade_actions`。
   - **借款 / 还款**：需要周转或还款时调用 `paper_bank`（有负债且净资产 ≤ 0 时不能继续借款）。有未结利息或计息债务时，结合 `interest_reserve` 为北京时间 00:00 扣息预留可用现金。
-  - **可选接济用户**：如需用自己账户的可用资金接济已开户用户，调用 `paper_transfer(user_id=bot_user_id, recipient_user_id=<纯数字QQ号>, ...)`；收款人必须使用可信纯数字 QQ 号（不能用昵称）。破产用户可收款但不会自动解冻；不要主动邀请用户下海。
+  - **可选接济用户**：如需用自己账户的可用资金接济已开户用户，调用 `paper_transfer(user_id=bot_user_id, recipient_user_id=<纯数字QQ号>, ...)`；收款人必须使用可信纯数字 QQ 号（不能用昵称）。破产用户收款清欠且净资产转正即自动恢复；不要主动邀请用户下海。
   - **观望**：如果本轮决定不动，说明行情、仓位或资金上的具体理由（不以“没用户指令”或虚构“今日额度用完”当理由）。
 
 4. 核对回执与简短汇报

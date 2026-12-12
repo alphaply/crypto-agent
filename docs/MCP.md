@@ -370,3 +370,7 @@ Hedge 按真实方向协调，One-way 共用净仓，现货按基础资产跨报
 独立 Paper Key、按外部用户 ID 的账户、现货/合约模拟交易、可调杠杆与银行负债已支持。接入步骤、工具字段和后台 API 见 [QQBot Paper MCP](QQBOT_PAPER_MCP.md)。
 
 账户转账、计息、主动下海、双榜与真实账户共管见 [账户生命周期说明](PAPER_ACCOUNT_LIFECYCLE.md)。Paper 默认目录增加 paper_transfer；configure_paper_account 增加显式 reset，排行榜 metric 为 return_pct 或 reset_count，旧 pnl 排名不再支持。
+
+## 0021–0023 升级说明
+
+Paper 工具返回 account_status、restriction_reason、interest_due、allowed_actions、recovery_actions、can_reset 和 account_epoch。只读密钥的 allowed_actions 为空。受限开仓返回 paper_account_restricted，例如“尚欠 7 USDT，可平仓、卖币或收款补足。”另有 paper_account_bankrupt、paper_reset_not_allowed 与 paper_epoch_changed。原回执重放保留原事实。

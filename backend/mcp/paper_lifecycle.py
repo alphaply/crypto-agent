@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import json
 import time
 from functools import wraps
@@ -18,6 +18,10 @@ UNIT = Decimal('.00000001')
 
 def initialize(account: dict, conn=None) -> None:
     from . import paper
+    account.setdefault('lifecycle_version', 2)
+    account.setdefault('reserved_spot', {})
+    account.setdefault('interest_due', 0)
+    account.setdefault('restriction_reason', None)
     account.setdefault('account_epoch', 0)
     account.setdefault('reset_count', 0)
     account.setdefault('account_status', 'active')
@@ -94,91 +98,162 @@ def interest_reserve(account: dict, conn=None) -> dict | None:
             'advisory_only': True, 'message': message}
 
 
-def recover_bankruptcy(conn, account: dict) -> None:
-    """Repair a proven legacy misclassification under the account write lock."""
+RULES = '北京时间每日零点按未还本金分段计单利。扣息看实际现金，挂单占用只影响可用余额。欠息已计入负现金，不计复利。仍有持仓或现货时可平仓、卖币、撤单、设置退出保护、合规减保证金或收款补足。空仓且净资产不大于零时破产，可收款、撤单、按可用余额还款。收款补清欠息且净资产转正后自动恢复。仅破产用户本人可通过 QQBot/MCP 明确发起下海重置。'
+ACTIONS = {
+    'active': (
+        'open_long open_short buy close_long close_short sell place_entry edit_entry place_exit '
+        'edit_exit cancel_order set_protection add_margin reduce_margin set_leverage borrow repay '
+        'transfer_out receive_transfer'
+    ).split(),
+    'restricted': (
+        'close_long close_short sell place_exit edit_exit cancel_order set_protection '
+        'reduce_margin repay receive_transfer'
+    ).split(),
+    'bankrupt': 'cancel_order repay receive_transfer reset'.split(),
+}
+RECOVERY = {
+    'active': [],
+    'restricted': 'close_long close_short sell reduce_margin receive_transfer cancel_order repay'.split(),
+    'bankrupt': 'receive_transfer cancel_order repay reset'.split(),
+}
+REASONS = {'active': None, 'restricted': 'interest_due', 'bankrupt': 'nonpositive_net_equity'}
+FIELDS = (
+    'account_status',
+    'restriction_reason',
+    'interest_due',
+    'allowed_actions',
+    'recovery_actions',
+    'can_reset',
+    'account_epoch',
+)
+
+
+def fields(view):
+    return {key: view[key] for key in FIELDS if key in view}
+
+
+def projection(account, *, known=True):
+    status = account['account_status']
+    reset = (
+        status == 'bankrupt'
+        and known
+        and not account.get('_legacy')
+        and account.get('account_type') != 'bot'
+        and not account.get('user_id', '').startswith('bot:')
+        and not account['positions']
+        and not account['spot']
+        and Decimal(str(account['cash'])) <= Decimal(str(account['debt']))
+    )
+    return dict(
+        account_status=status,
+        restriction_reason=REASONS[status],
+        interest_due=account['interest_due'],
+        account_epoch=account['account_epoch'],
+        allowed_actions=[x for x in ACTIONS[status] if reset or x != 'reset'],
+        recovery_actions=[x for x in RECOVERY[status] if reset or x != 'reset'],
+        can_reset=reset,
+    )
+
+
+def apply_cash_flow(account, flow):
     from . import paper
-    from .paper_storage import payload_page, history_limit
-    if account['account_status'] != 'bankrupt' or account.get('bankruptcy_reason') == 'insufficient_cash_for_interest':
-        return
-    namespace, user_id = account['namespace'], account['user_id']
-    boundaries = conn.execute("SELECT COALESCE(MAX(id) FILTER (WHERE kind='reset'),0), "
-                              "COALESCE(MAX(id) FILTER (WHERE kind='bankruptcy_recovered'),0) "
-                              "FROM paper_events WHERE namespace=%s AND user_id=%s "
-                              "AND kind IN ('reset','bankruptcy_recovered')", (namespace, user_id)).fetchone()
-    boundary, last_recovery = boundaries
-    events, progress = payload_page(conn, 'paper_events',
-                                   "namespace=%s AND user_id=%s AND kind IN ('interest','bankruptcy')",
-                                   (namespace, user_id), cursor=boundary, count=history_limit())
-    candidates = []
-    causes = set()
-    complete = not progress['has_more'] and not progress['skipped_records']
-    for event in events:
-        detail = event['payload']
-        if event['kind'] == 'bankruptcy':
-            if detail.get('reason') == 'insufficient_cash_for_interest':
-                account['bankruptcy_reason'] = 'insufficient_cash_for_interest'
-                paper._save(conn, account)
-                return
-            if event['id'] > last_recovery:
-                causes.add(detail.get('reason'))
-            continue
-        if detail.get('account_epoch') != account['account_epoch']:
-            complete = False
-            continue
-        try:
-            cash_after = paper.signed_cash(detail['cash_after'])
-            charged = paper.number(detail['interest'], positive=True)
-        except (KeyError, ValueError, TypeError, InvalidOperation):
-            complete = False
-            continue
-        if cash_after < 0:
-            # A later incoming transfer or the old unconditional position heal
-            # cannot erase a real cash shortfall within this account cycle.
-            account['bankruptcy_reason'] = 'insufficient_cash_for_interest'
-            paper._save(conn, account)
-            return
-        if event['id'] > last_recovery and charged and cash_after < paper.number(account.get('reserved_cash', 0)):
-            candidates.append(event['id'])
-    if not complete:
-        return
-    reason = None
-    if candidates and not causes and not account.get('bankruptcy_reason'):
+
+    delta = Decimal(str(flow)).quantize(UNIT)
+    account['cash'] = paper.money(paper.signed_cash(account['cash']) + delta)
+    if delta > 0:
+        account['interest_due'] = paper.money(max(Decimal(0), paper.number(account['interest_due']) - delta))
+
+
+def refresh_status(conn, account, operation_id=None, **evidence):
+    from . import paper
+
+    previous = account['account_status']
+    status = previous
+    if not account['positions'] and not account['spot']:
         view = paper.snapshot(account, conn=conn)
-        if paper.signed_cash(account['cash']) >= 0 and view['net_equity'] is not None and view['net_equity'] > 0:
-            reason = 'interest_reservation_misclassification'
-    if reason is None and (account.get('positions') or account.get('spot')) and causes <= {'nonpositive_net_equity'}:
-        if account.get('bankruptcy_reason') in {None, 'nonpositive_net_equity'}:
-            reason = 'active_positions_decoupled'
-    if reason is None:
+        if view['net_equity'] is not None:
+            status = 'bankrupt' if view['net_equity'] <= 0 else 'active'
+    if status != 'bankrupt':
+        if account['interest_due'] > 0:
+            status = 'restricted'
+        elif account['cash'] >= 0:
+            status = 'active'
+    account.update(account_status=status, restriction_reason=REASONS[status])
+    if status == 'bankrupt':
+        account['bankruptcy_reason'] = REASONS[status]
+    else:
+        account.pop('bankruptcy_reason', None)
+    if previous == status:
         return
-    account['account_status'] = 'active'
-    account.pop('bankruptcy_reason', None)
-    paper._save(conn, account)
-    paper._event(conn, account, 'bankruptcy_recovered', {
-        'reason': reason, 'account_epoch': account['account_epoch'],
-        'evidence_event_ids': candidates,
-    })
+    event = (
+        'bankruptcy'
+        if status == 'bankrupt'
+        else 'interest_restricted'
+        if status == 'restricted'
+        else 'bankruptcy_recovered'
+        if previous == 'bankrupt'
+        else 'interest_restriction_lifted'
+    )
+    paper._event(
+        conn,
+        account,
+        event,
+        dict(
+            previous_status=previous,
+            account_status=status,
+            reason=REASONS[status] or event,
+            interest_due=account['interest_due'],
+            **evidence,
+        ),
+        operation_id,
+    )
 
 
-def refresh_status(conn, account: dict) -> None:
-    from . import paper
-    if account['account_status'] == 'bankrupt':
-        return
-    if bool(account.get('positions')) or bool(account.get('spot')):
-        return
-    view = paper.snapshot(account, conn=conn)
-    if view['net_equity'] is not None and view['net_equity'] <= 0:
-        account['account_status'] = 'bankrupt'
-        account['bankruptcy_reason'] = 'nonpositive_net_equity'
-        paper._event(conn, account, 'bankruptcy', {'reason': 'nonpositive_net_equity', 'account_epoch': account['account_epoch']})
+class StateError(ValueError):
+    def __init__(self, code, message, view=None):
+        super().__init__(message)
+        self.data = dict(
+            error_code=code,
+            message=message,
+            error=message,
+            status='failed',
+            submitted=False,
+            submission='not_submitted',
+            **(view or {}),
+        )
 
 
-def assert_active(account: dict) -> None:
-    if account.get('account_status') == 'bankrupt':
-        raise ValueError('Account is bankrupt; only incoming transfers and an explicit 下海 reset are allowed')
+def assert_epoch(account):
     expected = execution_epoch.get()
     if expected is not None and expected != account['account_epoch']:
-        raise ValueError('Account cycle changed; old trading intent cannot use reset funds')
+        raise StateError('paper_epoch_changed', '账户周期已变化，请重新读取账户。')
+
+
+def authorize_action(account, action, conn=None):
+    from . import paper
+
+    assert_epoch(account)
+    state = projection(account)
+    if state['can_reset'] and conn is not None:
+        state = fields(paper.snapshot(account, conn=conn))
+    if (
+        action in state['allowed_actions']
+        or action in ('preferences', 'leverage', 'configure')
+        and account['account_status'] != 'bankrupt'
+    ):
+        return
+    if action == 'reset':
+        raise StateError('paper_reset_not_allowed', '仅符合破产条件的非机器人账户本人可明确发起下海重置。', state)
+    due = f"{account['interest_due']:.8f}".rstrip('0').rstrip('.')
+    if account['account_status'] == 'restricted':
+        raise StateError('paper_account_restricted', f'尚欠 {due} USDT，可平仓、卖币或收款补足。', state)
+    if account['account_status'] == 'bankrupt':
+        raise StateError(
+            'paper_account_bankrupt',
+            f'账户已破产，未清欠息 {due} USDT。可收款、撤单或按可用余额还款。欠息清零且净资产转正后自动恢复。',
+            state,
+        )
+    raise ValueError('Unsupported paper action')
 
 
 def capture_epoch(function):
@@ -228,6 +303,10 @@ def record_rate_change(conn, config: dict) -> None:
 
 def settle(conn, account: dict, now: float | None = None) -> None:
     from . import paper
+    if account.get('_legacy'):
+        raise ValueError('Paper account upgrade pending')
+    if not account['debt'] and not Decimal(account['interest_accrued']):
+        return
     # A rate revision must commit before a settlement can move past its
     # effective timestamp, or a concurrent edit could be missed forever.
     lock_scope(conn, 'paper-bank-policy')
@@ -259,21 +338,13 @@ def settle(conn, account: dict, now: float | None = None) -> None:
                                     (account['namespace'], account['user_id'], account['account_epoch'], day_end, charged)).fetchone()
             if inserted and charged:
                 cash = paper.signed_cash(account['cash'])
-                cash_shortfall = charged > cash
-                newly_insolvent = cash_shortfall and account.get('bankruptcy_reason') != 'insufficient_cash_for_interest'
-                if cash_shortfall:
-                    account['account_status'] = 'bankrupt'
-                    account['bankruptcy_reason'] = 'insufficient_cash_for_interest'
+                prior = paper.number(account['interest_due'])
+                account['interest_due'] = paper.money(prior + max(charged - max(cash, 0), 0))
                 account['cash'] = paper.money(cash - charged)
                 account['interest_paid'] = paper.money(Decimal(str(account['interest_paid'])) + charged)
-                paper._event(conn, account, 'interest', {'interest': paper.money(charged), 'period_end': day_end,
-                                                       'account_epoch': account['account_epoch']})
-                if newly_insolvent:
-                    paper._event(conn, account, 'bankruptcy', {
-                        'reason': 'insufficient_cash_for_interest', 'interest': paper.money(charged),
-                        'cash_before': paper.money(cash), 'period_end': day_end,
-                        'account_epoch': account['account_epoch'],
-                    })
+                paper._event(conn, account, 'interest', dict(interest=paper.money(charged), period_end=day_end,
+                             cash_before=paper.money(cash), interest_due_before=paper.money(prior)))
+                refresh_status(conn, account, period_end=day_end)
             accrued -= charged
         while changes and changes[0][0] == cursor:
             _, rate = changes.pop(0)
@@ -313,23 +384,28 @@ def transfer(caller, user_id, recipient_user_id, amount, operation_id):
         if previous is not None:
             return previous
         sender = paper._get(conn, namespace, user_id)
+        assert_epoch(sender)
         recipient = paper._get(conn, namespace, recipient_user_id)
+        from copy import deepcopy
+        originals = [deepcopy(sender),deepcopy(recipient)]
         for account in (sender, recipient):
             refresh_reservations(conn, account)
             settle(conn, account)
             refresh_status(conn, account)
-        if sender['account_status'] == 'bankrupt':
-            for account in (sender, recipient):
-                paper._save(conn, account)
+        try:
+            authorize_action(sender, 'transfer_out', conn)
+            if not sender['enabled']:
+                raise ValueError('Sender account is disabled')
+            if amount > paper.signed_cash(sender['cash']) - paper.number(sender['reserved_cash']):
+                raise ValueError('Transfer exceeds available cash')
+        except ValueError:
+            for before,account in zip(originals,(sender, recipient)):
+                if before!=account:
+                    paper._save(conn, account)
             conn.commit()
-            assert_active(sender)
-        assert_active(sender)
-        if not sender['enabled']:
-            raise ValueError('Sender account is disabled')
-        if amount > paper.signed_cash(sender['cash']) - paper.number(sender['reserved_cash']):
-            raise ValueError('Transfer exceeds available cash')
-        sender['cash'] = paper.money(paper.signed_cash(sender['cash']) - amount)
-        recipient['cash'] = paper.money(paper.signed_cash(recipient['cash']) + amount)
+            raise
+        apply_cash_flow(sender, -amount)
+        apply_cash_flow(recipient, amount)
         for account, flow in ((sender, -amount), (recipient, amount)):
             if account.get('competition_capital') is not None:
                 account['competition_capital'] = paper.money(Decimal(str(account['competition_capital'])) + flow)
@@ -339,12 +415,13 @@ def transfer(caller, user_id, recipient_user_id, amount, operation_id):
         details = {'amount': paper.money(amount), 'currency': 'USDT', 'sender_user_id': user_id, 'recipient_user_id': recipient_user_id}
         paper._event(conn, sender, 'transfer_out', details, operation_id)
         paper._event(conn, recipient, 'transfer_in', details, operation_id)
-        refresh_status(conn, sender)
-        view = paper.snapshot(sender, project=False, conn=conn)
+        refresh_status(conn, sender, operation_id)
+        refresh_status(conn, recipient, operation_id)
+        view = paper.snapshot(sender, conn=conn)
         result = {'status': 'completed', 'action': 'transfer', 'currency': 'USDT',
                   'operation_id': operation_id, **details, 'cash_after': view['cash'],
                   'available_cash': view['available_cash'], 'reserved_cash': view['reserved_cash'],
-                  'account': view}
+                  'account': view, **fields(view)}
         if view['interest_reserve'] is not None:
             result['interest_reserve'] = view['interest_reserve']
         _record(conn, caller, sender, operation_id, fingerprint, result)
@@ -353,6 +430,7 @@ def transfer(caller, user_id, recipient_user_id, amount, operation_id):
     return result
 
 
+@capture_epoch
 def reset(caller, user_id, operation_id):
     from . import paper
     from .paper_orders import rows, finish
@@ -370,7 +448,7 @@ def reset(caller, user_id, operation_id):
                        initial_capital=cfg['initial_balance'], competition_capital=cfg['initial_balance'],
                        leaderboard_visible=True, notifications_enabled=True, account_status='active',
                        account_epoch=epoch, reset_count=count, interest_cursor=time.time(), interest_accrued='0',
-                       interest_rate_at_cursor=str(cfg['daily_interest_rate']), interest_paid=0)
+                       interest_rate_at_cursor=str(cfg['daily_interest_rate']), interest_paid=0, interest_due=0, restriction_reason=None)
         return {'reset_count': count, 'account_epoch': epoch}
     return paper._write(caller, user_id, operation_id, {'action': 'reset'}, change)
 
@@ -383,6 +461,7 @@ def clear_accounts(*, namespace: str | None = None, clear_call_logs: bool = Fals
     target_ns = paper.identity(namespace, 'namespace') if namespace else None
     tables = (
         'paper_accounts', 'paper_orders', 'paper_events', 'paper_operations',
+        'paper_active_instruments', 'paper_account_work',
         'paper_batches', 'paper_batch_children', 'paper_batch_status',
         'paper_receipt_revisions', 'paper_receipt_watch', 'paper_raw_versions',
         'paper_source_revisions', 'paper_resource_origins', 'paper_origin_scans',
@@ -424,7 +503,11 @@ def clear_accounts(*, namespace: str | None = None, clear_call_logs: bool = Fals
             if target_ns is None:
                 conn.execute('DELETE FROM paper_scan_progress')
             else:
-                conn.execute('DELETE FROM paper_scan_progress WHERE worker LIKE %s', (f'ranking:{target_ns}:%',))
+                import hashlib
+                for account in existing_accounts:
+                    digest = hashlib.sha256((target_ns + '\0' + account['user_id']).encode()).hexdigest()
+                    conn.execute('DELETE FROM paper_scan_progress WHERE worker LIKE %s', ('performance:' + digest + '%',))
+                conn.execute('DELETE FROM paper_scan_progress WHERE starts_with(worker,%s)', (f'ranking:{target_ns}:',))
                 conn.execute(
                     "UPDATE paper_scan_progress SET cursor=0, payload='{}' "
                     "WHERE worker IN ('maintenance','finances','statistics:accounts','bootstrap')"
@@ -464,26 +547,9 @@ def clear_accounts(*, namespace: str | None = None, clear_call_logs: bool = Fals
 
 
 def maintenance_finances():
-    """Cursor scans include debt-only and frozen accounts, without network I/O."""
-    from . import paper
-    from .paper_storage import payload_page, batch_size
-    if not paper.settings()['enabled']:
-        return
-    with store.connection() as conn:
-        lock_scope(conn, 'paper-finance-scan')
-        row = conn.execute("SELECT cursor FROM paper_scan_progress WHERE worker='finances'").fetchone()
-        accounts, progress = payload_page(conn, 'paper_accounts', '1=1', (), cursor=row[0] if row else 0, count=batch_size())
-        for item in sorted(accounts, key=lambda r: (r['namespace'], r['user_id'])):
-            lock_scope(conn, 'paper-account', item['namespace'], item['user_id'])
-        for item in accounts:
-            account = paper._get(conn, item['namespace'], item['user_id'])
-            settle(conn, account)
-            refresh_status(conn, account)
-            paper._save(conn, account)
-        conn.execute("INSERT INTO paper_scan_progress(worker,cursor,payload) VALUES('finances',%s,'{}') "
-                     'ON CONFLICT(worker) DO UPDATE SET cursor=excluded.cursor',
-                     (progress['next_cursor'] if progress['has_more'] else 0,))
-        conn.commit()
+    from . import paper, paper_work
+    if paper.settings()['enabled']:
+        paper_work.process('finance')
 
 
 from .paper_storage import bounded

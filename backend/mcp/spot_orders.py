@@ -646,7 +646,7 @@ def execute(tool_name, arguments, config_id, symbol, operation_id):
 def reconcile(config_id):
     """Read-only exchange reconciliation; never retries a financial submission."""
     for row in _rows(config_id):
-        if row['state'] == 'failed':
+        if row['state'] == 'failed' or (row['state'] in ('filled','cancelled') and row['payload'].get('fill_verified')):
             continue
         try:
             mt, _ = _tool(config_id, row['symbol'])

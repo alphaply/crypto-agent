@@ -57,3 +57,36 @@ def test_post_exit_samples_only_closed_bars_at_fixed_horizons(local_db):
         result = json.loads(conn.execute('SELECT payload FROM execution_episodes').fetchone()[0])
     assert list(result['post_exit']) == ['15']
     assert result['post_exit']['15']['bar_close_ms'] == 6000000 + 15 * 60000
+
+def test_trade_wait_uses_five_seconds_and_closes_on_cancel(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import threading
+    from backend.utils import execution_stream
+
+    async def check():
+        wait = asyncio.wait_for
+        observed = []
+        entered = asyncio.Event()
+        async def watch(symbol):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def timed(coro, timeout):
+            observed.append(timeout)
+            return await wait(coro, timeout)
+
+        monkeypatch.setattr(execution_stream.asyncio, 'wait_for', timed)
+        client = SimpleNamespace(watch_my_trades=watch, close=AsyncMock())
+        worker = {'stop': threading.Event()}
+        worker['task'] = asyncio.create_task(execution_stream.consume(client, SimpleNamespace(symbol='BTC/USDT'), worker['stop']))
+        await entered.wait()
+        execution_stream._stop(worker)
+        try:
+            await worker['task']
+        except asyncio.CancelledError:
+            pass
+        assert observed == [5]
+        client.close.assert_awaited_once()
+    asyncio.run(check())

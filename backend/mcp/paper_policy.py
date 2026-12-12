@@ -8,7 +8,7 @@ import uuid
 from . import paper_storage
 
 VERSION = 1
-NON_TRADING_EVENTS = {'create', 'bot_created', 'borrow', 'repay', 'leverage', 'preferences', 'admin_adjustment', 'transfer_in', 'transfer_out', 'interest', 'bankruptcy', 'bankruptcy_recovered', 'reset'}
+NON_TRADING_EVENTS = {'create', 'bot_created', 'borrow', 'repay', 'leverage', 'preferences', 'admin_adjustment', 'transfer_in', 'transfer_out', 'interest', 'interest_restricted', 'interest_restriction_lifted', 'bankruptcy', 'bankruptcy_recovered', 'reset'}
 
 
 def venue(value=None):
@@ -105,12 +105,20 @@ def classify(resource, *, account=None, kind='orders', key='', conn=None):
     key = key or resource.get('order_id', '')
     if resource.get('origin_version') == VERSION and resource.get('origin_exchange') == resource.get('exchange') == 'binance':
         return {'classification': 'binance', 'reason_code': 'trusted_financial_origin', 'exchange': 'binance'}
+    if kind == 'orders' and conn is not None and account is not None and not account.get('_scan_origins') and not resource.get('origin_version'):
+        row = conn.execute('''SELECT o.classification,o.reason_code FROM paper_resource_origins o
+                  LEFT JOIN paper_source_revisions r USING(namespace,user_id)
+                  WHERE namespace=%s AND user_id=%s AND o.kind='orders' AND resource_key=%s AND fingerprint=%s
+                  AND policy_version=%s AND source_revision=coalesce(r.revision,0)''',
+                  (account['namespace'],account['user_id'],key,resource_fingerprint(resource),VERSION)).fetchone()
+        if row:
+            return dict(classification=row[0],reason_code=row[1])
     cached = (account or {}).get('_venue_origins', {}).get(kind + ':' + key)
     if cached:
         return cached
     if resource.get('exchange') and resource['exchange'] not in {'binance', 'bn'}:
         return {'classification': 'excluded_venue', 'reason_code': 'paper_venue_out_of_scope', 'exchange': resource['exchange']}
-    if conn is not None and account is not None:
+    if conn is not None and account is not None and account.get('_scan_origins'):
         sources, complete = _receipt_sources(conn, account['namespace'], account['user_id'], resource, kind, key)
         if complete and sources == {'binance'}:
             return {'classification': 'binance', 'reason_code': 'original_receipt_proves_origin', 'exchange': 'binance'}
@@ -138,8 +146,30 @@ def resource_fingerprint(resource):
 
 def persist_origin(conn, account, kind, key, resource, fact):
     fingerprint = resource_fingerprint(resource)
-    conn.execute('INSERT INTO paper_resource_origins(namespace,user_id,kind,resource_key,fingerprint,classification,reason_code,policy_version) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(namespace,user_id,kind,resource_key) DO UPDATE SET fingerprint=excluded.fingerprint,classification=excluded.classification,reason_code=excluded.reason_code,policy_version=excluded.policy_version',
-                 (account['namespace'], account['user_id'], kind, key, fingerprint, fact['classification'], fact['reason_code'], VERSION))
+    conn.execute('''INSERT INTO paper_resource_origins AS o
+        (namespace,user_id,kind,resource_key,fingerprint,classification,reason_code,policy_version,source_revision)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,COALESCE((SELECT revision FROM paper_source_revisions WHERE namespace=%s AND user_id=%s),0))
+        ON CONFLICT(namespace,user_id,kind,resource_key) DO UPDATE SET
+        fingerprint=excluded.fingerprint,classification=excluded.classification,reason_code=excluded.reason_code,
+        policy_version=excluded.policy_version,source_revision=excluded.source_revision
+        WHERE (o.fingerprint,o.classification,o.reason_code,o.policy_version,o.source_revision)
+        IS DISTINCT FROM (excluded.fingerprint,excluded.classification,excluded.reason_code,excluded.policy_version,excluded.source_revision)''',
+        (account['namespace'], account['user_id'], kind, key, fingerprint, fact['classification'], fact['reason_code'],
+         VERSION, account['namespace'], account['user_id']))
+
+
+def load_origins(conn, account):
+    cache = account['_venue_origins'] = {}
+    if not any(item.get('origin_version') != VERSION for kind in ('spot','positions')
+               for item in account[kind].values()) and not account.get('reserved_cash') and not account.get('reserved_spot'):
+        return
+    for row in conn.execute('''SELECT o.* FROM paper_resource_origins o LEFT JOIN paper_source_revisions r
+              USING(namespace,user_id) WHERE namespace=%s AND user_id=%s AND o.policy_version=%s
+              AND o.source_revision=COALESCE(r.revision,0)''', (account['namespace'],account['user_id'],VERSION)):
+        kind, key = row['kind'], row['resource_key']
+        item = account.get(kind, {}).get(key)
+        if item and resource_fingerprint(item) == row['fingerprint']:
+            cache[kind + ':' + key] = dict(classification=row['classification'],reason_code=row['reason_code'])
 
 
 def account_facts(account, conn=None):
@@ -170,9 +200,34 @@ def event_visible(event, *, conn=None, account=None):
 
 
 def performance_complete(conn, account):
-    """Closed foreign positions also prevent a Binance-only performance score."""
-    with paper_storage.transient_payloads():
-        return _performance_scan(conn, account)
+    key = (account['namespace'], account['user_id'])
+    pending = conn.execute("SELECT 1 FROM paper_account_work WHERE namespace=%s AND user_id=%s AND kind='performance'", key).fetchone()
+    if pending:
+        return False, 'paper_performance_scan_incomplete'
+    boundary = 0
+    if account['account_epoch']:
+        boundary = conn.execute("SELECT coalesce(max(id),0) FROM paper_events WHERE namespace=%s AND user_id=%s AND kind='reset' AND payload::jsonb->>'account_epoch'=%s",
+                                (*key, str(account['account_epoch']))).fetchone()[0]
+        if not boundary:
+            return False, 'paper_performance_scan_incomplete'
+    issue = conn.execute("SELECT 1 FROM paper_performance_events WHERE namespace=%s AND user_id=%s AND event_id>%s AND state!='binance' LIMIT 1", (*key,boundary)).fetchone()
+    return (False, 'paper_historical_performance_unverified') if issue else (True, None)
+
+
+def project_event(conn, account, event):
+    key = (account['namespace'], account['user_id'])
+    state = 'binance' if event_visible(event, conn=conn, account=account) else 'unresolved'
+    conn.execute('INSERT INTO paper_performance_events(namespace,user_id,event_id,state) VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',
+                 (*key,event['id'],state))
+    conn.execute("DELETE FROM paper_account_work WHERE namespace=%s AND user_id=%s AND kind='performance' AND revision=1", key)
+
+
+def performance_worker(account):
+    namespace, user_id = account['namespace'], account['user_id']
+    worker = 'performance:' + hashlib.sha256((namespace + '\0' + user_id).encode()).hexdigest()
+    if account.get('account_epoch', 0):
+        worker += ':epoch:' + str(account['account_epoch'])
+    return worker
 
 
 def _performance_scan(conn, account):
@@ -185,9 +240,7 @@ def _performance_scan(conn, account):
         boundary = conn.execute("SELECT COALESCE(MAX(id),0) FROM paper_events WHERE namespace=%s AND user_id=%s "
                                 "AND kind='reset' AND payload::jsonb->>'account_epoch'=%s",
                                 (namespace, user_id, str(account['account_epoch']))).fetchone()[0]
-    worker = 'performance:' + hashlib.sha256((namespace + '\0' + user_id).encode()).hexdigest()
-    if account.get('account_epoch', 0):
-        worker += ':epoch:' + str(account['account_epoch'])
+    worker = performance_worker(account)
     saved = conn.execute('SELECT cursor FROM paper_scan_progress WHERE worker=%s', (worker,)).fetchone()
     cursor = max(saved[0] if saved else 0, boundary)
     events, progress = paper_storage.payload_page(conn, 'paper_events', 'namespace=%s AND user_id=%s',

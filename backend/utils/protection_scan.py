@@ -3,7 +3,11 @@
 The original JSON stays authoritative. This small projection makes DONE history
 absent from the polling work set; malformed plans remain unresolved.
 """
+from threading import Event
 from backend.utils.runtime_capacity import positive_setting
+
+plan_wakeup = Event()
+monitor_wakeup = Event()
 
 
 def initialize_schema(cursor):

@@ -134,7 +134,7 @@ def test_liquidation_preserves_debt_and_borrow_allows_recovery(ledger):
     assert account['debt'] == 500
     assert account['net_equity'] == -10
     assert any(e['kind'] == 'liquidation' for e in paper.history(caller, '123456'))
-    with pytest.raises(ValueError, match='bankrupt'):
+    with pytest.raises(ValueError, match='已破产'):
         paper.bank(caller, '123456', 'borrow', 200, 'bank-after-loss')
     paper.reconcile()
     assert sum(e['kind'] == 'liquidation' for e in paper.history(caller, '123456')) == 1
@@ -257,6 +257,7 @@ def test_public_market_uses_only_anonymous_methods_and_rejects_stale_quotes(ledg
     class PublicExchange:
         def __init__(self, config):
             assert 'apiKey' not in config and 'secret' not in config
+            seen.append('opened')
             self.session = SimpleNamespace(close=lambda: seen.append('closed'))
         def market(self, symbol):
             return {'symbol': symbol, 'active': True, 'spot': ':' not in symbol, 'swap': ':' in symbol, 'linear': True}
@@ -280,4 +281,4 @@ def test_public_market_uses_only_anonymous_methods_and_rejects_stale_quotes(ledg
     ticker.update(timestamp=time.time() * 1000, bid=102, ask=101)
     with pytest.raises(ValueError, match='invalid'):
         PUBLIC_MARKET('BTC/USDT', 'spot')
-    assert seen.count('closed') == 7
+    assert seen.count('closed') == seen.count('opened') == 4

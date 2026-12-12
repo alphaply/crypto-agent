@@ -36,6 +36,14 @@ def _eight_pending_entries(caller):
     return pending
 
 
+def _upgrade(user):
+    from backend.mcp.paper_upgrade import drain
+    with store.connection() as conn:
+        conn.execute("UPDATE paper_accounts SET payload=(payload::jsonb-'lifecycle_version'-'interest_due')::text WHERE user_id=%s",(user,))
+        conn.commit()
+    return drain()
+
+
 def _old_interest_failure(user_id, amount, period_end, *, event_epoch=None):
     """Persist the old settlement format, which did not record a bankruptcy cause."""
     with store.connection() as conn:
@@ -126,7 +134,7 @@ def test_interest_reservation_shortfall_does_not_allow_an_unfunded_fill(ledger, 
 
 
 @pytest.mark.parametrize('market_type', ['spot', 'swap'])
-def test_actual_cash_shortfall_stays_frozen_with_holdings_and_after_receiving(ledger, clock, market_type):
+def test_actual_cash_shortfall_restricts_entries_and_allows_exits(ledger, clock, market_type):
     caller, ticker, _ = ledger
     create(caller, 'cash-shortfall')
     create(caller, 'cash-helper')
@@ -148,28 +156,18 @@ def test_actual_cash_shortfall_stays_frozen_with_holdings_and_after_receiving(le
     for _ in range(2):
         frozen = paper.get_account(caller, 'cash-shortfall')
         assert frozen['cash'] == -7
-        assert frozen['account_status'] == 'bankrupt'
-        assert frozen['bankruptcy_reason'] == 'insufficient_cash_for_interest'
-
-    lifecycle.transfer(caller, 'cash-helper', 'cash-shortfall', 100, 'cash-shortfall-help')
-    assert paper.get_account(caller, 'cash-shortfall')['cash'] == 93
-    ticker.update(price=300, bid=300, ask=300)
-    paper.reconcile()
-    frozen = paper.get_account(caller, 'cash-shortfall')
-    assert frozen['account_status'] == 'bankrupt'
-    assert len(frozen['spot' if market_type == 'spot' else 'positions']) == 1
-    assert orders.get_orders(caller, 'cash-shortfall')['orders'][0]['state'] == 'open'
-    with pytest.raises(ValueError, match='bankrupt'):
-        orders.cancel(caller, 'cash-shortfall', pending['order']['order_id'], 'cash-shortfall-cancel')
-    with pytest.raises(ValueError, match='bankrupt'):
-        orders.execute_market(
-            caller, 'cash-shortfall', market_type, symbol, exit_action,
-            'cash-shortfall-close', close_all=True,
-        )
-    for action in ('borrow', 'repay'):
-        with pytest.raises(ValueError, match='bankrupt'):
-            paper.bank(caller, 'cash-shortfall', action, 1, f'cash-shortfall-{action}-blocked')
-    assert not any(event['kind'] == 'bankruptcy_recovered' for event in paper.history(caller, 'cash-shortfall'))
+        assert frozen['account_status'] == 'restricted'
+        assert frozen['interest_due'] == 7 and not frozen['can_reset']
+    with pytest.raises(lifecycle.StateError,match='尚欠 7'):
+        paper.bank(caller,'cash-shortfall','borrow',1,'restricted-borrow')
+    with pytest.raises(lifecycle.StateError,match='尚欠 7'):
+        lifecycle.transfer(caller,'cash-shortfall','cash-helper',1,'restricted-send')
+    lifecycle.transfer(caller,'cash-helper','cash-shortfall',4,'partial-incoming')
+    assert paper.get_account(caller,'cash-shortfall')['interest_due']==3
+    orders.cancel(caller,'cash-shortfall',pending['order']['order_id'],'cash-shortfall-cancel')
+    assert paper.get_account(caller,'cash-shortfall')['interest_due']==3
+    closed = orders.execute_market(caller,'cash-shortfall',market_type,symbol,exit_action,'restricted-close',close_all=True)
+    assert closed['interest_due']==0 and closed['account_status']=='bankrupt' and closed['can_reset']
     reset = lifecycle.reset(caller, 'cash-shortfall', 'cash-shortfall-reset')
     assert reset['account']['account_status'] == 'active'
     assert reset['account'].get('bankruptcy_reason') is None
@@ -179,7 +177,7 @@ def test_actual_cash_shortfall_stays_frozen_with_holdings_and_after_receiving(le
 @pytest.mark.parametrize(('cash', 'expected_cash', 'status'), [
     (10, 0, 'active'),
     (10.00000001, .00000001, 'active'),
-    (9.99999999, -.00000001, 'bankrupt'),
+    (9.99999999, -.00000001, 'restricted'),
 ])
 def test_interest_cash_boundary_uses_ledger_precision(ledger, clock, cash, expected_cash, status):
     caller, _, _ = ledger
@@ -213,6 +211,7 @@ def test_historical_reserved_cash_false_bankruptcy_recovers_without_reset(ledger
     before_orders = orders.get_orders(caller, 'eight-orders')['orders']
     clock[0] += 86400
     saved = _old_interest_failure('eight-orders', 10000, clock[0])
+    assert _upgrade('eight-orders')==0
     recovered = paper.get_account(caller, 'eight-orders')
     assert recovered['account_status'] == 'active'
     for key in ('cash', 'debt', 'reserved_cash', 'interest_paid', 'account_epoch', 'reset_count', 'fees'):
@@ -256,12 +255,13 @@ def test_historical_freeze_without_current_cycle_interest_proof_does_not_recover
             account.update(account_status='bankrupt', interest_cursor=clock[0])
             paper._save(conn, account)
             conn.commit()
+    assert _upgrade('eight-orders')>0
     assert paper.get_account(caller, 'eight-orders')['account_status'] == 'bankrupt'
     assert len(orders.get_orders(caller, 'eight-orders')['orders']) == 8
     assert not any(event['kind'] == 'bankruptcy_recovered' for event in paper.history(caller, 'eight-orders'))
 
 
-def test_historical_real_interest_shortfall_does_not_heal_when_money_arrives(ledger, clock):
+def test_historical_shortfall_recovers_when_money_arrives(ledger, clock):
     caller, _, _ = ledger
     create(caller, 'old-shortfall')
     create(caller, 'old-helper')
@@ -270,15 +270,16 @@ def test_historical_real_interest_shortfall_does_not_heal_when_money_arrives(led
     paper.admin_update('qqbot', 'old-shortfall', paper.AccountUpdate(cash=3))
     clock[0] += 86400
     _old_interest_failure('old-shortfall', 10, clock[0])
-    assert paper.get_account(caller, 'old-shortfall')['account_status'] == 'bankrupt'
+    assert _upgrade('old-shortfall')==0
+    assert paper.get_account(caller, 'old-shortfall')['account_status'] == 'restricted'
     lifecycle.transfer(caller, 'old-helper', 'old-shortfall', 100, 'old-shortfall-help')
     account = paper.get_account(caller, 'old-shortfall')
     assert account['cash'] == 93
     assert account['debt'] == 1000
     assert account['interest_paid'] == 10
     assert len(account['spot']) == 1
-    assert account['account_status'] == 'bankrupt'
-    assert not any(event['kind'] == 'bankruptcy_recovered' for event in paper.history(caller, 'old-shortfall'))
+    assert account['account_status']=='active' and account['interest_due']==0
+    assert any(event['kind']=='interest_restriction_lifted' for event in paper.history(caller,'old-shortfall'))
 
 
 def test_later_positive_interest_settlement_does_not_hide_earlier_real_bankruptcy(ledger, clock):
@@ -308,13 +309,14 @@ def test_later_positive_interest_settlement_does_not_hide_earlier_real_bankruptc
     clock[0] += 86400
     _old_interest_failure('older-shortfall', 10, clock[0])
 
+    assert _upgrade('older-shortfall')==0
     account = paper.get_account(caller, 'older-shortfall')
     assert account['cash'] == 83
     assert account['reserved_cash'] == 1000
     assert account['interest_paid'] == 20
-    assert account['account_status'] == 'bankrupt'
+    assert account['account_status'] == 'active'
     assert len(account['spot']) == 1
-    assert not any(event['kind'] == 'bankruptcy_recovered' for event in paper.history(caller, 'older-shortfall'))
+    assert any(event['kind'] == 'bankruptcy_recovered' for event in paper.history(caller, 'older-shortfall'))
 
 
 def test_incomplete_interest_history_cannot_recover_before_hidden_cash_shortfall(ledger, clock, monkeypatch):
@@ -340,12 +342,12 @@ def test_incomplete_interest_history_cannot_recover_before_hidden_cash_shortfall
     clock[0] += 86400
     _old_interest_failure('limited-history', 10, clock[0])
 
-    # The first interest event has nonnegative cash; the later genuine failure
-    # lies beyond the allowed evidence scan. Incomplete proof must stay frozen.
+    # One row per page must still reach the second, genuine shortfall.
     monkeypatch.setenv('PAPER_HISTORY_SCAN_LIMIT', '1')
+    assert _upgrade('limited-history')==0
     account = paper.get_account(caller, 'limited-history')
     assert account['cash'] == -7
-    assert account['account_status'] == 'bankrupt'
+    assert account['account_status'] == 'restricted' and account['interest_due']==7
     with store.connection() as conn:
         recovered = conn.execute(
             "SELECT COUNT(*) FROM paper_events WHERE namespace=%s AND user_id=%s AND kind='bankruptcy_recovered'",
@@ -354,7 +356,7 @@ def test_incomplete_interest_history_cannot_recover_before_hidden_cash_shortfall
     assert recovered == 0
 
 
-def test_explicit_equity_bankruptcy_is_not_reclassified_after_funding_and_interest(ledger, clock):
+def test_explicit_equity_bankruptcy_recovers_after_funding_and_interest(ledger, clock):
     caller, _, _ = ledger
     create(caller, 'equity-frozen')
     create(caller, 'equity-helper')
@@ -368,16 +370,14 @@ def test_explicit_equity_bankruptcy_is_not_reclassified_after_funding_and_intere
     assert paper.get_account(caller, 'equity-frozen')['bankruptcy_reason'] == 'nonpositive_net_equity'
     lifecycle.transfer(caller, 'equity-helper', 'equity-frozen', 2000, 'equity-frozen-help')
     clock[0] += 86400
-    # Old accounts can lack the new reason field but retain their explicit
-    # bankruptcy audit event. A later positive settlement cannot override it.
-    _old_interest_failure('equity-frozen', 10, clock[0])
+    lifecycle.maintenance_finances()
     account = paper.get_account(caller, 'equity-frozen')
     assert account['cash'] == 1990
     assert account['net_equity'] == 990
     assert account['reserved_cash'] == 1995
     assert account['spot'] == account['positions'] == []
-    assert account['account_status'] == 'bankrupt'
-    assert not any(event['kind'] == 'bankruptcy_recovered' for event in paper.history(caller, 'equity-frozen'))
+    assert account['account_status'] == 'active'
+    assert any(event['kind'] == 'bankruptcy_recovered' for event in paper.history(caller, 'equity-frozen'))
 
 
 def test_recovery_reloads_latest_balance_before_saving_a_stale_account(ledger, clock):
@@ -398,11 +398,7 @@ def test_recovery_reloads_latest_balance_before_saving_a_stale_account(ledger, c
         paper._save(conn, account)
         conn.commit()
     assert stale['cash'] == 1056660
-    with store.connection() as conn:
-        repaired = paper.upgrade_account(conn, stale)
-        assert repaired['cash'] == 1056760
-        assert repaired['account_status'] == 'active'
-        conn.commit()
+    assert _upgrade('eight-orders')==0
     account = paper.get_account(caller, 'eight-orders')
     assert account['cash'] == 1056760
     assert account['debt'] == 1000000
@@ -426,6 +422,7 @@ def test_resolved_equity_bankruptcy_does_not_block_a_later_reservation_recovery(
         conn.commit()
     clock[0] += 86400
     _old_interest_failure('eight-orders', 10000, clock[0])
+    assert _upgrade('eight-orders')==0
 
     account = paper.get_account(caller, 'eight-orders')
     assert account['cash'] == 1056660

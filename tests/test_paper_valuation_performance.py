@@ -5,6 +5,7 @@ import pytest
 
 from backend.mcp import paper, paper_competition, paper_lifecycle, paper_orders, paper_policy, paper_storage, store
 from test_mcp_paper import create, ledger
+from backend.mcp import paper_work, paper_upgrade
 
 
 @pytest.mark.parametrize('exchange', ['okx', None])
@@ -19,12 +20,9 @@ def test_reset_excludes_prior_cycle_unverified_performance_but_preserves_audit(l
         conn.commit()
     assert paper.get_account(caller, '123456')['completeness']['valuation'] == 'incomplete'
 
-    paper_lifecycle.reset(caller, '123456', 'reset-current-cycle-proof')
-    view = paper.get_account(caller, '123456')
-    assert view['completeness']['valuation'] == 'complete'
-    assert view['net_equity'] == 1000
-    assert view['performance_pnl'] == 0
-    assert paper_competition.leaderboard(caller, user_id='123456')['self']['return_pct'] == 0
+    with pytest.raises(paper_lifecycle.StateError,match='仅符合破产条件'):
+        paper_lifecycle.reset(caller, '123456', 'reset-current-cycle-proof')
+    assert not paper.get_account(caller,'123456')['can_reset']
     with store.connection() as conn:
         events = conn.execute("SELECT payload FROM paper_events WHERE kind='buy'").fetchall()
     assert len(events) == 1 and json.loads(events[0][0])['fill']['exchange'] == exchange
@@ -36,7 +34,7 @@ def test_reset_still_requires_complete_current_cycle_scan(ledger, monkeypatch):
     with store.connection() as conn:
         account = paper._get(conn, 'qqbot', '123456')
         for _ in range(8):
-            paper._event(conn, account, 'buy', {'fill': {'exchange': 'okx'}})
+            paper._event(conn, account, 'buy', {'fill': {'exchange': 'binance'}})
         account.update(account_status='bankrupt', bankruptcy_reason='insufficient_cash_for_interest', cash=-1, debt=1)
         paper._save(conn, account)
         conn.commit()
@@ -45,11 +43,12 @@ def test_reset_still_requires_complete_current_cycle_scan(ledger, monkeypatch):
         account = paper._get(conn, 'qqbot', '123456')
         for _ in range(5):
             paper._event(conn, account, 'buy', {'fill': {'exchange': 'binance'}})
+        conn.execute("INSERT INTO paper_account_work(namespace,user_id,kind) VALUES('qqbot','123456','performance')")
         conn.commit()
     monkeypatch.setenv('PAPER_SCAN_BATCH_SIZE', '2')
     first = paper.get_account(caller, '123456')
     assert first['completeness']['reason_codes'] == ['paper_performance_scan_incomplete']
-    paper.get_account(caller, '123456')
+    assert paper_upgrade.drain()==0
     complete = paper.get_account(caller, '123456')
     assert complete['completeness']['valuation'] == 'complete'
     with store.connection() as conn:
@@ -109,7 +108,6 @@ def test_new_epoch_scan_cannot_advance_a_stale_old_epoch_reader(ledger, monkeypa
         account = paper._get(conn, 'qqbot', '123456')
         for _ in range(5):
             paper._event(conn, account, 'buy', {'fill': {'exchange': 'binance'}})
-        paper._event(conn, account, 'buy', {'fill': {'exchange': 'okx'}})
         account.update(account_status='bankrupt', bankruptcy_reason='insufficient_cash_for_interest', cash=-1, debt=1)
         paper._save(conn, account)
         conn.commit()
@@ -119,7 +117,8 @@ def test_new_epoch_scan_cannot_advance_a_stale_old_epoch_reader(ledger, monkeypa
     # Simulate a read which loaded its old account before reset but only now
     # evaluates historical provenance. The new epoch must not skip its pages.
     with store.connection() as conn:
-        assert paper_policy.performance_complete(conn, account) == (False, 'paper_performance_scan_incomplete')
+        conn.execute("UPDATE paper_performance_events SET state='unresolved' WHERE event_id=1")
+        assert paper_policy.performance_complete(conn, account) == (False, 'paper_historical_performance_unverified')
         for _ in range(3):
             complete, reason = paper_policy.performance_complete(conn, account)
         assert not complete and reason == 'paper_historical_performance_unverified'
@@ -160,10 +159,14 @@ def test_admin_adjustment_commits_incremental_valuation_progress(ledger, monkeyp
         paper._save(conn, account)
         conn.commit()
     monkeypatch.setenv('PAPER_SCAN_BATCH_SIZE', '2')
+    with store.connection() as conn:
+        conn.execute("INSERT INTO paper_account_work(namespace,user_id,kind) VALUES('qqbot','123456','performance')")
+        conn.commit()
     cursors = []
     for name in ('first-adjustment', 'second-adjustment'):
         view = paper.admin_update('qqbot', '123456', paper.AccountUpdate(name=name))
         assert view['completeness']['valuation'] == 'incomplete'
+        paper_work.process('performance')
         with store.connection() as conn:
             saved = conn.execute("SELECT cursor FROM paper_scan_progress WHERE worker LIKE 'performance:%%' "
                                  "AND worker NOT LIKE '%%:unresolved'").fetchone()

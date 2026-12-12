@@ -3,6 +3,9 @@ from backend.storage import lock_scope
 
 import json
 import time
+from decimal import Decimal
+from .paper_lifecycle import StateError
+from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
@@ -181,11 +184,16 @@ def paper_dashboard(namespace: str | None = None, user_id: str | None = None, li
                             'unrealized_pnl': sum(a['unrealized_pnl'] for a in accounts['items']) if complete_equity else None,
                             'performance_pnl': sum(a['performance_pnl'] for a in accounts['items']) if complete_equity and all(a['performance_pnl'] is not None for a in accounts['items']) else None,
                             'enabled_accounts': sum(a['enabled'] for a in accounts['items']),
-                            'bankrupt_accounts': sum(a['account_status'] == 'bankrupt' for a in accounts['items']),
+                            'active_accounts': sum(a['account_status']=='active' for a in accounts['items']),
+                'restricted_accounts': sum(a['account_status']=='restricted' for a in accounts['items']),
+                'interest_due_total': float(sum(Decimal(str(a['interest_due'])) for a in accounts['items'])),
+                'bankrupt_accounts': sum(a['account_status'] == 'bankrupt' for a in accounts['items']),
                             'net_equity': sum(a['net_equity'] for a in accounts['items']) if complete_equity else None,
                             'valuation_status': 'complete' if complete_equity else 'incomplete',
                             'open_orders': sum(o['state'] == 'open' for o in orders['orders']),
                             'summary_scope': 'returned_accounts_and_orders', 'account_count': len(accounts['items'])}}
+    except StateError as exc:
+        return JSONResponse({'detail': str(exc), **exc.data}, status_code=400, headers={'Cache-Control':'no-store'})
     except (ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -196,6 +204,8 @@ def paper_statistics(namespace: str | None = None, user_id: str | None = None,
     from .paper_statistics import statistics
     try:
         return {'success': True, **statistics(namespace, user_id, period)}
+    except StateError as exc:
+        return JSONResponse({'detail': str(exc), **exc.data}, status_code=400, headers={'Cache-Control':'no-store'})
     except (ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -206,6 +216,8 @@ def paper_analytics(namespace: str | None = None, user_id: str | None = None,
     from .paper_analytics import analytics
     try:
         return {'success': True, **analytics(namespace, user_id, period)}
+    except StateError as exc:
+        return JSONResponse({'detail': str(exc), **exc.data}, status_code=400, headers={'Cache-Control':'no-store'})
     except (ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -247,6 +259,8 @@ def create_paper_account_admin(namespace: str, user_id: str):
     caller = {'id': 'admin', 'key_type': 'paper', 'paper_namespace': namespace, 'scopes': ['read', 'trade']}
     try:
         return {'success': True, **paper.create_account(caller, user_id, 'admin-create-' + store.digest(namespace + ':' + user_id)[:24])}
+    except StateError as exc:
+        return JSONResponse({'detail': str(exc), **exc.data}, status_code=400, headers={'Cache-Control':'no-store'})
     except (ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -296,5 +310,7 @@ def adjust_paper_position_admin(namespace: str, user_id: str, position_id: str, 
     caller = {'id': 'admin', 'key_type': 'paper', 'paper_namespace': namespace, 'scopes': ['read', 'trade']}
     try:
         return {'success': True, **manage(caller, user_id, position_id, **payload.model_dump(exclude_none=True))}
+    except StateError as exc:
+        return JSONResponse({'detail': str(exc), **exc.data}, status_code=400, headers={'Cache-Control':'no-store'})
     except (ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc

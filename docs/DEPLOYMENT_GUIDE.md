@@ -161,3 +161,15 @@ curl --max-time 10 http://127.0.0.1:31421/health
 Docker Compose 同时移除这两个服务的 `mem_limit`、`memswap_limit`、`cpus` 和 `deploy.resources.limits`；清除旧的 `RESOURCE_EXPECTED_MEMORY_BYTES`、`RESOURCE_EXPECTED_MEMORY_SWAP_TOTAL_BYTES`、`RESOURCE_EXPECTED_CPU_CPUS` 及 `CAPACITY_PROFILE_SHA256` 环境声明。不使用巨大哨兵数值冒充无限额。保留原凭据、数据卷、端口、账户锁、请求超时和唯一 scheduler。通过 `docker inspect` 和进程内 cgroup 读取确认配额确实未设置。
 
 这种测试不再以固定1GiB容器或RSS平台阈值作为部署门槛。旧的失败/中断验收报告原样保留；发布仍须完成回归、前端构建、隔离空数据烟测、Git提交推送及带revision的不可变镜像发布。生产验收只调用账户、订单及行情等只读工具，记录并发量、耗时、进程RSS峰值、主机可用内存、swap和OOM证据，结论限定于实际验证的负载。
+
+## 0021–0023 升级说明
+
+先备份并验证可恢复性，停止所有旧写者。用相同数据库配置顺序执行以下命令。
+
+```sh
+uv run python -m backend.storage.migrate
+uv run python -m backend.storage.migrate --check
+uv run python -m backend.mcp.paper_upgrade --drain
+```
+
+检查 paper_account_work 中非 finance 项和 progress。未决时排查原证据再重跑，核对 POSTGRES_ACCEPTANCE.md 后启用服务。未有新交易时可恢复验证过的备份。新版已提交金融写入时须停写保全审计、修复重验，禁止旧二态写者接管或覆盖新交易。
