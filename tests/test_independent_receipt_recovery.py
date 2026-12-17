@@ -267,7 +267,7 @@ def test_missing_cycle_query_diagnoses_but_does_not_restore(real_short):
 
 
 @pytest.mark.parametrize('case', ['quantity', 'history', 'ownership'])
-def test_missing_cycle_rejects_incomplete_or_conflicting_evidence(real_short, case):
+def test_missing_cycle_diagnosis_and_live_close_auto_sync(real_short, case):
     service, exchange = real_short
     from backend.utils.independent_cycle_recovery import diagnose_cycle
     if case == 'quantity':
@@ -282,12 +282,13 @@ def test_missing_cycle_rejects_incomplete_or_conflicting_evidence(real_short, ca
         if case == 'ownership':
             conn.execute('DELETE FROM execution_order_links')
         conn.commit()
+    diagnosis, candidate = diagnose_cycle(service, 'ETH/USDT:USDT', 'SHORT')
+    assert candidate is None
+    assert diagnosis['reason_code'] == {'quantity': 'quantity_mismatch', 'history': 'incomplete_history', 'ownership': 'incomplete_ownership_evidence'}[case]
     before = len(exchange.calls)
-    result = call('close', close_args(), 'missing-bad-close')
-    assert result['status'] == 'failed'
-    assert result['error_code'] == 'independent_position_cycle_missing'
-    assert result['details']['reason_code'] == {'quantity': 'quantity_mismatch', 'history': 'incomplete_history', 'ownership': 'incomplete_ownership_evidence'}[case]
-    assert len(exchange.calls) == before
+    result = call('close', close_args(), f'missing-live-close-{case}')
+    assert result['status'] in {'submitted', 'completed'}
+    assert len(exchange.calls) == before + 1
 
 
 @pytest.mark.parametrize('failure', ['rejection', 'timeout'])

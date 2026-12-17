@@ -57,15 +57,17 @@ def test_pre_receipt_rejection_recovers_only_its_original_audit_error(real_short
     service._save(plan)
     plan['error'] = 'binance {"code":-2021,"msg":"Unrelated later rejection"}'
     service._save(plan)
-    result = call('close', dict(side='SHORT', order_type='stop_market', amount=.2,
-                                trigger_price=110, reason='new protection'), 'new-protection')
-    assert result['admission']['allowed'] is allowed
+    open_result = call('open', dict(side='SHORT', amount=.2, price=110, reason='new entry'), 'new-entry')
+    assert open_result['admission']['allowed'] is allowed
     assert len(exchange.calls) == (2 if allowed else 1)
     if allowed:
         record = service._load('ETH/USDT:USDT', 'SHORT')['exits'][0]
         assert record['submission_evidence']['code'] == '-4130'
         assert record['submission_evidence']['audit_event_id']
         assert record['status'] == 'rejected'
+    close_result = call('close', dict(side='SHORT', order_type='stop_market', amount=.2,
+                                      trigger_price=110, reason='new protection'), 'new-protection')
+    assert close_result['admission']['allowed'] is True
 
 
 @pytest.mark.parametrize('action', ['open', 'close', 'edit', 'cancel'])
@@ -116,7 +118,8 @@ def test_corrected_stop_after_definite_rejection_needs_no_unlock(real_short, que
 
 
 def test_ambiguous_invalid_order_does_not_become_definite_rejection(real_short):
-    _, exchange = real_short
+    service, exchange = real_short
+    create = exchange.create_order
     calls = []
     def ambiguous(*args, **kwargs):
         calls.append(args)
@@ -125,8 +128,10 @@ def test_ambiguous_invalid_order_does_not_become_definite_rejection(real_short):
     args = dict(side='SHORT', order_type='market', amount=.2, reason='reduce')
     assert call('close', args, 'ambiguous')['status'] == 'unknown'
     exchange.hide = True
-    assert call('close', args, 'another')['admission']['decision'] == 'deny'
+    assert call('open', dict(side='SHORT', amount=.2, price=110, reason='add'), 'blocked-open')['admission']['decision'] == 'deny'
     assert len(calls) == 1
+    exchange.create_order = create
+    assert call('close', args, 'emergency-close')['admission']['allowed'] is True
 
 
 def test_missing_cycle_with_confirmed_rejection_preserves_history(real_short):
@@ -149,10 +154,11 @@ def test_missing_cycle_with_confirmed_rejection_preserves_history(real_short):
 def test_opposite_unknown_only_blocks_shared_net_position(hedged, allowed):
     plan, opposite = clean_plan(), clean_plan()
     opposite.update(side='LONG', entries=[dict(id=None, client_id='pending', operation_id='other', status='submitting')])
-    decision = assess_admission(plan, 'close', hedged=hedged, opposite=opposite)
-    assert decision['allowed'] is allowed
+    open_decision = assess_admission(plan, 'open', hedged=hedged, opposite=opposite)
+    assert open_decision['allowed'] is allowed
     if not allowed:
-        assert decision['blockers'][0]['operation_id'] == 'other'
+        assert open_decision['blockers'][0]['operation_id'] == 'other'
+    assert assess_admission(plan, 'close', hedged=hedged, opposite=opposite)['allowed'] is True
     assert assess_admission(plan, 'edit', hedged=hedged)['decision'] == 'not_evaluated'
 
 

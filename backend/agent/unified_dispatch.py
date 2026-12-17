@@ -214,8 +214,18 @@ def refresh_native_operation(config_id, symbol, operation_id, previous, *, marke
                 return _refresh_attached_operation(config_id, symbol, operation_id, result, native_intent=intent, market_tool=mt)
             saved = json.loads(native['result']) if native['result'] else {}
             order_id = saved.get('id') or result.get('exchange_order_id')
-            order = mt.exchange.fetch_order(str(order_id or native['client_id']), symbol,
-                {} if order_id else {'clientOrderId': native['client_id']})
+            order_type = (intent.get('action') or {}).get('order_type')
+            if order_type in {'stop_market', 'take_profit_market', 'stop_limit', 'take_profit_limit'}:
+                from backend.utils.exit_orders import fetch_conditional_order
+                order = fetch_conditional_order(
+                    mt.exchange,
+                    str(order_id) if order_id else None,
+                    symbol,
+                    client_id=None if order_id else native['client_id'],
+                ) or {}
+            else:
+                order = mt.exchange.fetch_order(str(order_id or native['client_id']), symbol,
+                    {} if order_id else {'clientOrderId': native['client_id']})
             if (not order.get('id') or order_id and str(order['id']) != str(order_id) or
                     not order_id and order.get('clientOrderId') != native['client_id']):
                 raise ValueError('Original client order identity is not verified')

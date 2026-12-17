@@ -582,7 +582,7 @@ def test_real_close_verified_flat_without_active_cycle_is_skipped(local_db, cycl
 
 
 @pytest.mark.parametrize('cycle_state', ['MISSING', 'DONE'])
-def test_real_close_untracked_position_rejects_without_adoption(local_db, cycle_state):
+def test_real_close_untracked_position_auto_syncs_and_competing_owner_still_rejects(local_db, cycle_state):
     ex = Exchange()
     ex.quantity = 3
     original_market = ex.market
@@ -592,20 +592,114 @@ def test_real_close_untracked_position_rejects_without_adoption(local_db, cycle_
         plan = svc._new('ETH/USDT:USDT', 'LONG')
         plan['state'] = 'DONE'
         svc._save(plan)
-        # A previous account's completed cycle is not proof of current ownership.
         ex.apiKey = 'different-offline-account'
         svc = IndependentExits(svc.mt)
-    previous = svc._load('ETH/USDT:USDT', 'LONG')
+    result = svc.close('ETH/USDT', 'LONG', 0, 'stop_market', trigger_price=90, operation_id='untracked-sl')
+    assert result['status'] in {'open', 'waiting_trigger', 'submitted', 'completed'}
+    assert len(ex.calls) == 1
+    synced = svc._load('ETH/USDT:USDT', 'LONG')
+    assert synced['state'] == 'ACTIVE' and synced['adoption']['source'] == 'auto_sync'
+
+    # Competing active ownership by another configuration must still be rejected.
+    other = IndependentExits(SimpleNamespace(exchange=ex, config_id='other-cfg'))
     with pytest.raises(IndependentPositionError) as caught:
-        svc.close('ETH/USDT', 'LONG', 0, operation_id='untracked')
+        other.close('ETH/USDT', 'LONG', 0, operation_id='competing-close')
     assert caught.value.code == 'independent_position_cycle_missing'
-    details = caught.value.details
-    assert details['symbol'] == 'ETH/USDT:USDT' and details['pos_side'] == 'LONG'
-    assert details['cycle_state'] == cycle_state
-    assert details['position_amount'] == pytest.approx(.3)
-    assert 'ownership' in details['next_action'] and 'operation ID' in details['next_action']
-    assert svc._load('ETH/USDT:USDT', 'LONG') == previous
-    assert ex.calls == []
+    assert caught.value.details['reason_code'] == 'competing_ownership'
+
+
+def test_real_short_sl_and_tp_bypass_stale_verification_gates(local_db, monkeypatch):
+    import json
+    from backend.agent import agent_tools
+    from backend.agent.agent_models import CloseOrder
+    from backend.agent.unified_trading import execute_v3_actions
+    from backend.config import config
+    from backend.utils import position_management as management
+    from backend.utils import visible_management
+
+    ex = Exchange()
+    ex.quantity = 0.004
+    original_market = ex.market
+    ex.market = lambda symbol: {**original_market(symbol), 'symbol': 'BTC/USDT:USDT', 'base': 'BTC', 'contractSize': 1.0}
+    ex.markets['BTC/USDT:USDT'] = ex.market('BTC/USDT:USDT')
+    ex.fetch_positions = lambda symbols: [{'symbol': 'BTC/USDT:USDT', 'side': 'short', 'contracts': ex.quantity, 'hedged': True, 'entryPrice': 45500.0}]
+    ex.fetch_ticker = lambda symbol: {'last': 45500.0}
+    ex.fetch_my_trades = lambda *a, **k: []
+    ex.fetch_open_orders = lambda symbol, params=None: [
+        dict(o, symbol=symbol, info={'closePosition': True} if o.get('type') == 'stop_market' else {})
+        for o in ex.orders.values()
+        if o.get('status') == 'open'
+        and ((params or {}).get('trigger') is True) == (o.get('type') == 'stop_market')
+    ]
+    runtime_cfg = {'config_id': 'cfg', 'mode': 'REAL', 'exit_mode': 'independent_exits', 'symbols': ['BTC/USDT']}
+    mt = SimpleNamespace(
+        exchange=ex,
+        config_id='cfg',
+        runtime_config=runtime_cfg,
+        get_account_status=lambda *a, **k: {'available_balance': 100.0, 'positions': [], 'real_open_orders': []},
+    )
+    monkeypatch.setattr(config, 'get_config_by_id', lambda _: runtime_cfg)
+    monkeypatch.setattr(agent_tools, 'MarketTool', lambda **_: mt)
+    monkeypatch.setattr('backend.utils.market_data.MarketTool', lambda **_: mt)
+    claim = visible_management.claim_management(mt, 'BTC/USDT:USDT', 'SHORT')
+    with database.get_db_conn() as conn:
+        conn.execute('INSERT INTO visible_management_actions(claim_id,owner,version,operation_id,state,payload) VALUES(%s,%s,%s,%s,%s,%s)',
+                     (claim['claim_id'], 'cfg', claim['version'], 'stale-op', 'unknown', json.dumps({'symbol': 'BTC/USDT:USDT'})))
+        conn.execute('INSERT INTO position_management_actions(account_scope,symbol,side,owner,operation_id,state,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s)',
+                     (visible_management._legacy_scope(mt), 'BTC/USDT:USDT', 'SHORT', 'cfg', 'stale-legacy-op', 'unresolved', 0))
+        conn.commit()
+
+    v3_res = execute_v3_actions(
+        {
+            'contract_version': 3,
+            'actions': [
+                {'action': 'close', 'symbol': 'BTC/USDT', 'side': 'SHORT', 'order_type': 'stop_market',
+                 'trigger_price': 46500, 'close_all': True, 'reason': '补挂全仓止损'},
+                {'action': 'close', 'symbol': 'BTC/USDT', 'side': 'SHORT', 'order_type': 'limit',
+                 'price': 44650, 'amount': 0.002, 'reason': 'TP1 分批止盈 50%'},
+            ],
+        },
+        config_id='cfg',
+        symbol='BTC/USDT',
+        config=runtime_cfg,
+        operation_id='v3-short-sl-tp',
+    )
+    assert 'requires verification' not in json.dumps(v3_res)
+    assert [row['status'] for row in v3_res['results']] == ['submitted', 'submitted'], v3_res
+
+    create = ex.create_order
+    def record_order(symbol, type, side, amount, price, params):
+        res = create(symbol, type, side, amount, price, params)
+        ex.orders[str(res['id'])].update(type=type, side=side, info=dict(params))
+        return res
+    ex.create_order = record_order
+    mkt_res = json.loads(agent_tools.close_position_real.func(
+        orders=[CloseOrder(pos_side='SHORT', exit_type='market', amount=0.001, reason='即时市价减仓')],
+        config_id='cfg',
+        symbol='BTC/USDT',
+    ))
+    assert mkt_res['status'] in {'submitted', 'completed'}, mkt_res['results'][0].get('error') or mkt_res
+    assert 'requires verification' not in json.dumps(mkt_res)
+    assert len(ex.calls) == 3
+
+    from backend.agent.unified_dispatch import refresh_native_operation
+    cond_calls = []
+    orig_fetch_order = ex.fetch_order
+    def conditional_only(oid, symbol, params=None):
+        cond_calls.append(dict(params or {}))
+        if not (params or {}).get('trigger'):
+            raise ccxt.OrderNotFound('trigger orders require trigger=True')
+        return orig_fetch_order(oid, symbol, params)
+    ex.fetch_order = conditional_only
+    sl_native = v3_res['results'][0]['result']['order_id']
+    refreshed = refresh_native_operation(
+        'cfg', 'BTC/USDT', 'v3-short-sl-tp:0',
+        v3_res['results'][0]['result'],
+        market_tool=mt,
+    )
+    assert refreshed is not None and refreshed.get('status') in {'submitted', 'completed'}
+    assert str(refreshed.get('order_id', '')).endswith(sl_native.split(':', 1)[-1])
+    assert any(call.get('trigger') is True for call in cond_calls)
 
 
 def test_real_close_pending_entry_does_not_skip_or_submit_exit(local_db):

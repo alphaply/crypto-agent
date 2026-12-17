@@ -983,7 +983,7 @@ def action_reservation(service, symbol, side, operation_id):
             old = conn.execute("SELECT * FROM position_management_actions WHERE account_scope=%s AND symbol=%s "
                                "AND (side=%s OR side='BOTH' OR %s='BOTH') AND state IN ('running','unresolved') LIMIT 1",
                                (service.account_scope, symbol, scope_side, scope_side)).fetchone()
-            if old:
+            if old and old['operation_id'] == operation_id:
                 raise ValueError('Another exchange action is running; inspect its original operation')
             conn.execute('INSERT INTO position_management_actions(account_scope,symbol,side,owner,operation_id,state,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(account_scope,symbol,side) DO UPDATE SET owner=excluded.owner,operation_id=excluded.operation_id,state=excluded.state,updated_at=excluded.updated_at',
                          (service.account_scope, symbol, scope_side, service.config_id, operation_id, 'running', time.time()))

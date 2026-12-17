@@ -344,7 +344,7 @@ class PositionProtection:
             if plan and plan["state"] != "DONE":
                 self._reconcile(plan)
             if plan and plan["state"] != "DONE":
-                if plan.get("error") or plan["state"] == "EXITING":
+                if plan["state"] == "EXITING":
                     raise ValueError("Existing protection needs reconciliation before adding exposure")
                 if any(not e.get("id") and e.get('status') not in TERMINAL for e in plan["entries"]):
                     raise ValueError("An entry submission is unresolved; do not duplicate it")
@@ -473,8 +473,6 @@ class PositionProtection:
                 raise ValueError('Order already ended; do not reopen it as an amendment')
             if entry.get('amendment', {}).get('state') == 'pending':
                 raise ValueError('Previous amendment outcome is unresolved; query rather than resubmit')
-            if plan.get('error'):
-                raise ValueError('Protection/entry reconciliation must complete before another amendment')
             current = self._query(entry, symbol)
             if not current or entry.get('status') in TERMINAL:
                 raise ValueError('Entry is no longer open')

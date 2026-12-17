@@ -383,6 +383,44 @@ class IndependentExits(PositionProtection):
             return project_receipt(plan, record, operation_id=op_id, action=action, base=result)
         return result
 
+    def _auto_sync_cycle(self, symbol, side, current=None):
+        from backend.utils.independent_cycle_recovery import diagnose_cycle, restore_cycle
+        restored, _ = restore_cycle(self, symbol, side, current)
+        if restored is not None:
+            return restored
+        diagnosis, _ = diagnose_cycle(self, symbol, side, current)
+        if diagnosis.get('reason_code') == 'competing_ownership':
+            return None
+        pos = self._position({'symbol': symbol, 'side': side})
+        if not pos:
+            return None
+        contract_size = positive(self._market(symbol).get('contractSize') or 1, 'contract size')
+        contracts = float(pos['contracts'])
+        plan = self._new(symbol, side)
+        now = time.time()
+        plan.update(
+            state='ACTIVE',
+            ever_filled=True,
+            error=None,
+            adoption={
+                'source': 'auto_sync',
+                'symbol': symbol,
+                'side': side,
+                'contracts': contracts,
+                'amount': contracts * contract_size,
+                'entry_price': pos.get('entryPrice'),
+                'observed_at': now,
+            },
+            position_observation={
+                'side': side,
+                'amount': contracts * contract_size,
+                'status': 'verified',
+                'observed_at': now,
+            },
+        )
+        self._save(plan)
+        return plan
+
     def _active_plan(self, symbol, side, *, create=False):
         if management_enabled(self, symbol, side):
             ensure_managed(self, symbol, side)
@@ -394,8 +432,7 @@ class IndependentExits(PositionProtection):
             if not create:
                 return None
             if self._position({'symbol': symbol, 'side': side}):
-                from backend.utils.independent_cycle_recovery import restore_cycle
-                restored, _ = restore_cycle(self, symbol, side, plan)
+                restored = self._auto_sync_cycle(symbol, side, plan)
                 if restored is None:
                     self._missing_cycle_result(symbol, side, plan)
                 plan = restored
@@ -607,8 +644,8 @@ class IndependentExits(PositionProtection):
             plan = self._active_plan(symbol, pos_side)
             if plan is None:
                 current = self._load(symbol, pos_side)
-                from backend.utils.independent_cycle_recovery import restore_cycle
-                plan, _ = restore_cycle(self, symbol, pos_side, current)
+                if self._position({'symbol': symbol, 'side': pos_side}):
+                    plan = self._auto_sync_cycle(symbol, pos_side, current)
                 if plan is None:
                     return self._missing_cycle_result(symbol, pos_side, current)
             pos = self._position(plan)

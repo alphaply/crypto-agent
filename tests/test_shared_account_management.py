@@ -62,8 +62,8 @@ def test_cross_connection_close_uses_actual_position():
     assert len(venue.writes) == 1
 
 
-@pytest.mark.parametrize('operation_id', ['different-request', 'original-unknown'])
-def test_unknown_submission_still_blocks_reissuing_on_another_connection(operation_id):
+@pytest.mark.parametrize('operation_id,blocked', [('different-request', False), ('original-unknown', True)])
+def test_unknown_submission_blocks_only_same_operation_on_another_connection(operation_id, blocked):
     import json
     a = tool('a')
     first = management.claim_management(a, SYMBOL, 'LONG')
@@ -73,9 +73,13 @@ def test_unknown_submission_still_blocks_reissuing_on_another_connection(operati
         conn.commit()
     b = tool('b')
     shared = management.claim_management(b, SYMBOL, 'LONG')
-    with pytest.raises(ValueError, match='requires verification'):
+    if blocked:
+        with pytest.raises(ValueError, match='requires verification'):
+            with management.financial_reservation(b, shared, operation_id):
+                pytest.fail('Unresolved original write was bypassed')
+    else:
         with management.financial_reservation(b, shared, operation_id):
-            pytest.fail('Unresolved original write was bypassed')
+            pass
 
 
 def test_other_connection_edits_and_cancels_original_order_without_recreating():

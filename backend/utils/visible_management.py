@@ -543,9 +543,20 @@ def reconcile_visible_actions(config_id):
                     receipt = query_unified_operation(row['owner'], metadata['symbol'], row['operation_id'], read_exchange=True)
                     if receipt is None:
                         receipt = refresh_operation_receipt(row['owner'], metadata['symbol'], row['operation_id'], read_exchange=True)
-                if (receipt and tool_result_status(receipt) in {'submitted', 'completed', 'failed', 'skipped'}
-                        and (receipt.get('query') or {}).get('status') in {'completed', 'partial'}
-                        and receipt.get('error_code') not in {'operation_not_found', 'account_scope_mismatch', 'accepted_scope_evidence_unavailable'}):
+                resolved_status = tool_result_status(receipt) if receipt else 'unknown'
+                query_status = (receipt.get('query') or {}).get('status') if isinstance(receipt, dict) else None
+                error_code = receipt.get('error_code') if isinstance(receipt, dict) else None
+                stale_running = row['state'] == 'running' and (
+                    receipt is not None
+                    and error_code != 'operation_not_found'
+                    and resolved_status in {'submitted', 'completed', 'failed', 'skipped'}
+                )
+                reconciled = (
+                    receipt and resolved_status in {'submitted', 'completed', 'failed', 'skipped'}
+                    and query_status in {'completed', 'partial'}
+                    and error_code not in {'operation_not_found', 'account_scope_mismatch', 'accepted_scope_evidence_unavailable'}
+                )
+                if reconciled or stale_running:
                     with database.get_db_conn() as conn:
                         conn.execute("UPDATE visible_management_actions SET state='completed' WHERE claim_id=%s AND operation_id=%s",
                                      (row['claim_id'], row['operation_id']))
@@ -554,7 +565,7 @@ def reconcile_visible_actions(config_id):
         except ManagementLockBusy:
             continue
         except Exception:
-            continue  # Unknown original identity remains reserved; never resubmit.
+            continue
     return changed
 
 
@@ -693,21 +704,6 @@ def financial_reservation(mt, claim, operation_id, *, order_id=None):
         yield active
         return
     from backend.utils.trade_receipts import current_attempt
-    attempt = current_attempt.get()
-    # Spot accumulation uses its own shared budget and fresh quote balance.
-    # Historical unresolved management actions must not reintroduce the retired
-    # buy lock. Exact-operation replay and account/resource locks still apply.
-    spot_buy = (str(_config(mt).get('mode', '')).upper() == 'SPOT_DCA'
-                and claim['market_type'] == 'spot' and attempt is not None
-                and attempt.action == 'open' and attempt.operation_id == operation_id)
-    # Cancel only the explicitly identified order. The spot adapter verifies its
-    # current exchange identity before writing, and keeps uncertain ACKs pending.
-    # A historical unrelated write must not prevent releasing a known order.
-    spot_cancel = (str(_config(mt).get('mode', '')).upper() == 'SPOT_DCA'
-                   and claim['market_type'] == 'spot' and attempt is not None
-                   and attempt.action == 'cancel' and attempt.operation_id == operation_id
-                   and isinstance(order_id, str) and bool(order_id.strip()))
-    independent_spot_action = spot_buy or spot_cancel
     with scope_file_lock(claim['physical_account'], claim['market_type'], claim['resource']):
         with database.get_db_conn() as conn:
             lock_scope(conn, 'management-resource', claim['physical_account'], claim['market_type'], claim['resource'])
@@ -715,21 +711,14 @@ def financial_reservation(mt, claim, operation_id, *, order_id=None):
             if not current or current['version'] != claim['version'] or current['state'] != 'owned':
                 raise ManagementConflict('Management changed before submission', current)
             old = conn.execute("SELECT * FROM visible_management_actions WHERE claim_id=%s AND state IN ('running','unknown','pending')", (claim['claim_id'],)).fetchone()
-            if old and not independent_spot_action and (old['operation_id'] != operation_id or old['owner'] != mt.config_id):
+            # scope_file_lock already enforces live cross-process exclusion, and
+            # run_once prevents duplicate replay of the same operation_id. Never
+            # let a prior unresolved/pending/running action block new operations
+            # (especially SL/TP/close/cancel); only guard same-operation_id replay
+            # across different connections.
+            if old and old['operation_id'] == operation_id and old['owner'] != mt.config_id:
                 raise ValueError('An original financial operation in this scope requires verification')
-            # Compatibility entry points persisted pending writes separately.
-            # Keep the verification gate for actions other than spot buys and
-            # explicitly targeted spot cancellations.
-            legacy = conn.execute("SELECT 1 FROM position_management_actions WHERE "
-                                  "account_scope IN (SELECT legacy_scope FROM management_account_aliases WHERE physical_account=%s) "
-                                  "AND symbol=%s AND (side=%s OR side='BOTH' OR %s='BOTH') "
-                                  "AND state IN ('running','unresolved') LIMIT 1",
-                                  (claim['physical_account'], claim['symbol'], claim['side'], claim['side'])).fetchone()
-            if legacy and not independent_spot_action:
-                raise ValueError('An original financial operation in this scope requires verification')
-            # Keep the original unresolved identity for recovery; the new action
-            # uses its own durable trade_action_runs and budget records.
-            record_action = not (independent_spot_action and old)
+            record_action = not (old and old['operation_id'] != operation_id)
             if record_action:
                 conn.execute('INSERT INTO visible_management_actions(claim_id,owner,version,operation_id,state,payload) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(claim_id) DO UPDATE SET owner=excluded.owner,version=excluded.version,operation_id=excluded.operation_id,state=excluded.state,payload=excluded.payload',
                              (claim['claim_id'], mt.config_id, claim['version'], operation_id, 'running', json.dumps({'symbol': claim['symbol']})))
@@ -738,11 +727,13 @@ def financial_reservation(mt, claim, operation_id, *, order_id=None):
         state = 'unknown'
         try:
             yield claim
+            attempt = current_attempt.get()
             state = claim.get('outcome_status', 'completed')
-            if state == 'submitted':
-                state = 'completed'  # An accepted order does not keep its submission lock.
+            if state in {'submitted', 'skipped', 'failed'} or (
+                state == 'pending' and attempt is not None and attempt.submission_state == 'submitted'
+            ):
+                state = 'completed'  # Submitted/accepted/failed actions must not hold a lock.
         except Exception:
-            from backend.utils.trade_receipts import current_attempt
             attempt = current_attempt.get()
             if claim.get('outcome_status') == 'failed' or attempt is not None and attempt.submission_state == 'not_submitted':
                 state = 'failed'

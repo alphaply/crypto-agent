@@ -149,13 +149,31 @@ def test_new_spot_buy_keeps_existing_limits(spot_buys, boundary):
     assert 'requires verification' not in json.dumps(result)
 
 
-def test_spot_sell_still_requires_original_operation_verification(spot_buys):
+def test_spot_sell_is_not_blocked_by_unrelated_old_action(spot_buys):
     old_action(spot_buys, 'unknown')
+    spot_buys.venue.markets['BNB/USDT']['info'] = {'orderTypes': ['LIMIT', 'MARKET']}
+    spot_buys.venue.orders['buy-1'] = {
+        'id': 'buy-1', 'symbol': 'BNB/USDT', 'type': 'limit', 'side': 'buy',
+        'amount': 0.008, 'price': 726, 'status': 'closed', 'filled': 0.008, 'remaining': 0,
+    }
+    spot_buys.venue.fetch_balance = lambda: {
+        'USDT': {'total': 100, 'free': spot_buys.venue.available, 'used': 100 - spot_buys.venue.available},
+        'BTC': {'total': 0, 'free': 0, 'used': 0},
+        'BNB': {'total': 0.008, 'free': 0.008, 'used': 0},
+    }
+    spot_buys.venue.fetch_my_trades = lambda *a, **k: [
+        {'id': 't1', 'order': 'buy-1', 'side': 'buy', 'amount': 0.008, 'fees': [{'cost': 0, 'currency': 'USDT'}]},
+    ]
+    database.save_order_log('buy-1', 'BNB/USDT', 'Agent', 'buy', 726, 0, 0, 'seed',
+                            trade_mode='SPOT_DCA', config_id='spot', amount=0.008, status='FILLED')
     result = execute(spot_buys, [{'action': 'close', 'symbol': 'BNB/USDT', 'side': 'LONG',
-                                'order_type': 'market', 'amount': .008, 'reason': 'offline sell'}])
-    assert result['status'] == 'failed'
-    assert 'requires verification' in result['results'][0]['result']['error']
-    assert not spot_buys.venue.writes
+                                'order_type': 'limit', 'price': 726, 'amount': .008, 'reason': 'offline sell'}])
+    assert result['status'] in {'submitted', 'completed'}
+    assert 'requires verification' not in json.dumps(result)
+    assert len(spot_buys.venue.writes) == 1
+    with database.get_db_conn() as conn:
+        assert conn.execute("SELECT state FROM visible_management_actions WHERE operation_id=%s",
+                            ('old-bnb-operation',)).fetchone()['state'] == 'unknown'
 
 
 @pytest.mark.parametrize('state,legacy', [('unknown',False),('pending',False),('running',False),('unresolved',True)])
@@ -238,11 +256,12 @@ def test_spot_buy_keeps_process_lock(spot_buys):
         current_attempt.reset(token)
 
 
-def test_futures_open_keeps_original_verification_gate(spot_buys):
+def test_futures_open_allows_new_ops_and_keeps_same_operation_replay_gate(spot_buys):
     from backend.utils.trade_receipts import TradeAttempt, current_attempt
     from test_visible_position_management import SYMBOL, tool
 
-    mt = tool()
+    mt = tool('owner-a')
+    other = tool('owner-b')
     claim = management.claim_management(mt, SYMBOL, 'LONG')
     with database.get_db_conn() as conn:
         conn.execute('INSERT INTO visible_management_actions '
@@ -252,8 +271,18 @@ def test_futures_open_keeps_original_verification_gate(spot_buys):
         conn.commit()
     token = current_attempt.set(TradeAttempt('new-futures', 'open'))
     try:
+        with management.financial_reservation(mt, claim, 'new-futures'):
+            pass
+    finally:
+        current_attempt.reset(token)
+    with database.get_db_conn() as conn:
+        row = conn.execute("SELECT state FROM visible_management_actions WHERE operation_id='original-futures'").fetchone()
+        assert row['state'] == 'unknown'
+    shared_claim = management.claim_management(other, SYMBOL, 'LONG')
+    token = current_attempt.set(TradeAttempt('original-futures', 'open'))
+    try:
         with pytest.raises(ValueError, match='requires verification'):
-            with management.financial_reservation(mt, claim, 'new-futures'):
-                pytest.fail('Futures pending operation was ignored')
+            with management.financial_reservation(other, shared_claim, 'original-futures'):
+                pytest.fail('Same-operation cross-connection replay was not blocked')
     finally:
         current_attempt.reset(token)

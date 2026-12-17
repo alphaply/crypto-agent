@@ -79,18 +79,28 @@ def assess_admission(plan: dict, action: str | ActionIntent, *, hedged: bool,
         blockers = [b for b in blockers if target and b.get('client_id') == target.get('client_id')]
         if target and target.get('id') and not target.get('replacement'):
             blockers = []  # _cancel resolves its current parent/child before sending.
-    reason = 'order_evidence_unverified' if blockers else None
     position = plan.get('position_observation') or {}
+    live_exit_allowed = (
+        intent.effect in {'reduce_position', 'conditional_protection'}
+        and not plan.get('position_error')
+        and position.get('status') == 'verified'
+        and float(position.get('amount') or 0) > 0
+    )
+    if live_exit_allowed:
+        for item in blockers:
+            warnings.append({'reason_code': item.get('reason_code', 'order_evidence_unverified'), 'operation_id': item.get('operation_id')})
+        blockers = []
+    reason = 'order_evidence_unverified' if blockers else None
     if intent.action != 'cancel':
-        if plan.get('ownership_error'):
+        if plan.get('ownership_error') and not live_exit_allowed:
             reason = reason or 'ownership_evidence_unverified'
         if plan.get('position_error') or position.get('status') != 'verified':
             reason = reason or 'position_evidence_unverified'
-        if (not price_only_edit and (plan.get('cleanup_fill_unseen') or plan.get('unobserved_entry_fills')
+        if (not price_only_edit and not live_exit_allowed and (plan.get('cleanup_fill_unseen') or plan.get('unobserved_entry_fills')
                 or (plan.get('state') == 'EXITING' and not cycle_quiescent(plan)
                     and intent.effect in {'increase_exposure', 'modify_entry'}))):
             reason = reason or 'cycle_cleanup_unverified'
-        if not price_only_edit and not snapshot.hedged and opposite and opposite.get('state') != 'DONE':
+        if not price_only_edit and not live_exit_allowed and not snapshot.hedged and opposite and opposite.get('state') != 'DONE':
             shared = unresolved_orders(opposite)
             if (shared or opposite.get('position_error') or opposite.get('cleanup_fill_unseen')
                     or opposite.get('unobserved_entry_fills') or opposite.get('state') == 'EXITING'):
